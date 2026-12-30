@@ -66,6 +66,7 @@ function entryFromStat(target, info, hiddenPaths) {
     ? [...archiveFormats].find(([extension]) => name.toLowerCase().endsWith(`.${extension}`))?.[1]
     : undefined;
   const mode = Number(info.mode);
+  const nlink = Number(info.nlink ?? 1);
   const identity = info.ino ? `${info.dev}:${info.ino}` : undefined;
   return {
     name, path: target, kind,
@@ -73,6 +74,7 @@ function entryFromStat(target, info, hiddenPaths) {
     mtimeMs: 'mtimeNs' in info ? Number(info.mtimeMs) + Number(info.mtimeNs % 1000000n) / 1e6 : info.mtimeMs,
     ctimeMs: 'ctimeNs' in info ? Number(info.ctimeMs) + Number(info.ctimeNs % 1000000n) / 1e6 : info.ctimeMs,
     mode,
+    nlink,
     ...(identity && {identity}),
     isHidden: name.startsWith('.') || hiddenPaths.has(target.toLowerCase()),
     isExecutable: kind === 'file' && (windows
@@ -91,7 +93,10 @@ async function readEntry(target, hiddenPaths, signal) {
     try {
       entry.linkTarget = await fs.readlink(target);
       signal?.throwIfAborted();
-      await fs.stat(target);
+      const targetInfo = await fs.stat(target);
+      if (targetInfo.isDirectory()) {
+        entry.linkTargetKind = 'directory';
+      }
     } catch (error) {
       signal?.throwIfAborted();
       entry.error = toVfsError(error, target);

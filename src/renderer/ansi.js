@@ -113,21 +113,27 @@ export function normalizeColorMode(mode = 'auto') {
 }
 
 /**
- * Standard ANSI 16-color mode stays the default on standard environments (Linux/WSL/macOS/SSH).
- * On Windows ('auto'), use exact DOS/VGA RGB truecolor so non-standard default palettes
- * like Windows Terminal's Campbell (`cyan` -> `#3A96DD` sky blue) render authentic MDIR colors.
+ * Use exact DOS/VGA RGB truecolor on Windows and modern 256-color/truecolor terminals
+ * (including SSH sessions from Windows Terminal where `TERM=xterm-256color`) so non-standard
+ * default palettes like Windows Terminal's Campbell (`cyan` -> `#3A96DD` sky blue) still
+ * render authentic MDIR colors. Fall back to ANSI 16-color on legacy/console terminals.
  */
 // Darkened cyan background for VS Code's default `minimumContrastRatio: 4.5`:
 // keeps authentic whiteBright (#ffffff, contrast 4.97) and yellowBright (#ffff55, contrast 4.65)
 // intact without VS Code rewriting the text to dark colors.
 export const VSCODE_CYAN_BG = Object.freeze([0, 125, 125]); // #007d7d
 
+const MODERN_TRUECOLOR_TERM_RE = /256color|truecolor|direct|kitty|alacritty|wezterm|ghostty|foot|tmux|screen/i;
+
 export function resolveColorMode(configMode = 'auto', env = process.env, platform = process.platform) {
   const mode = normalizeColorMode(configMode);
   if (mode === 'vga') return 'vga';
   if (mode === 'ansi16') return 'ansi16';
-  if (env?.TERM === 'dumb') return 'ansi16';
-  if (platform === 'win32' || env?.TERM_PROGRAM === 'vscode') return 'vga';
+  const term = env?.TERM || '';
+  if (term === 'dumb' || term === 'linux' || term === 'vt100') return 'ansi16';
+  if (platform === 'win32' || env?.TERM_PROGRAM === 'vscode' || env?.WT_SESSION) return 'vga';
+  if (/^(truecolor|24bit)$/i.test(env?.COLORTERM || '')) return 'vga';
+  if (MODERN_TRUECOLOR_TERM_RE.test(term)) return 'vga';
   return 'ansi16';
 }
 

@@ -685,12 +685,13 @@ function renderNcdSpatialMap(buffer, state, theme, { top, height, width, box, no
           buffer.fillRect(sx, screenY, colW, 1, curStyle);
           buffer.drawText(sx, screenY, lineText, curStyle, colW);
         } else {
+          const fg = isEllipsis
+            ? theme.mcdStatus
+            : (isAncestor ? theme.mcdStatus : getMcdDepthFg(theme, row.depth));
           const style = {
-            fg: isEllipsis
-              ? theme.mcdStatus
-              : (isAncestor ? theme.mcdStatus : getMcdDepthFg(theme, row.depth)),
+            fg,
             bg: theme.mcdBg,
-            bold: true,
+            bold: isEllipsis || isAncestor || (fg !== 'black' && fg !== 'white'),
           };
           const used = buffer.drawText(sx, screenY, lineText, style, colW);
           // On the first row only, keep the outgoing horizontal bridge touching the parent label.

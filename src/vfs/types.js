@@ -13,6 +13,7 @@
  *   mtimeMs: number,
  *   ctimeMs?: number,
  *   mode?: number,
+ *   nlink?: number,
  *   identity?: string,
  *   isHidden: boolean,
  *   isExecutable: boolean,
@@ -26,6 +27,7 @@
  *   path: string,
  *   kind: 'file' | 'directory' | 'symlink' | 'drive' | 'exit',
  *   linkTarget?: string,
+ *   linkTargetKind?: 'file' | 'directory',
  *   archiveFormat?: string,
  *   error?: VfsError
  * }} VfsEntry

@@ -59,6 +59,30 @@ function formatMdirTime(ms) {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+/**
+ * Midnight Commander (mc)-style 1-cell prefix symbol before file/directory names:
+ *   `/` directory, `~` symlink to directory, `@` symlink to file, `!` broken symlink,
+ *   `&` hard link (nlink > 1), `*` executable, `|` FIFO, `=` socket, `+` block, `-` char, ` ` regular file.
+ */
+export function entryPrefixSymbol(entry) {
+  if (!entry || entry.kind === 'drive') return '';
+  if (entry.kind === 'directory' || entry.kind === 'parent') return '/';
+  if (entry.kind === 'symlink') {
+    if (entry.error) return '!';
+    return entry.linkTargetKind === 'directory' ? '~' : '@';
+  }
+  const fileType = typeof entry.mode === 'number' ? (entry.mode & 0o170000) : 0;
+  if (fileType === 0o010000) return '|';
+  if (fileType === 0o140000) return '=';
+  if (fileType === 0o060000) return '+';
+  if (fileType === 0o020000) return '-';
+  if (entry.kind === 'file') {
+    if (Number(entry.nlink) > 1) return '&';
+    if (entry.isExecutable) return '*';
+  }
+  return ' ';
+}
+
 function formatAttr(entry) {
   if (entry.kind === 'drive') return 'DRV ';
   const d = entry.kind === 'directory' || entry.kind === 'parent' ? 'D' : '.';
@@ -264,6 +288,7 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
       if (isCursor) buffer.fillRect(colX, y, colW, 1, cellStyle);
 
       const mark = isSelected ? '►' : ' ';
+      const prefix = entryPrefixSymbol(entry);
       if (grid.columns === 1) {
         // Authentic MDIR III 1-column detail table: NAME  [ SubDir ] / size  YY-MM-DD HH:MM  ATTR
         if (entry.kind === 'drive') {
@@ -281,10 +306,11 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
           const meta = width >= 54
             ? ` ${sizeCol}  ${dateCol} ${timeCol}  ${attrCol}`
             : ` ${sizeCol}`;
-          const nameBudget = Math.max(6, colW - meta.length - 1);
+          const nameBudget = Math.max(5, colW - meta.length - 2);
           const fitted = fitMiddle(entry.name, nameBudget, { preserveExt: entry.kind === 'file' }).text;
           buffer.drawText(colX, y, mark, cellStyle, 1);
-          buffer.drawText(colX + 1, y, fitted, nameStyle, Math.max(0, colW - 1));
+          buffer.drawText(colX + 1, y, prefix, cellStyle, 1);
+          buffer.drawText(colX + 2, y, fitted, nameStyle, Math.max(0, colW - 2));
           if (colW > meta.length + 6) {
             buffer.drawText(colX + colW - meta.length, y, meta, cellStyle, meta.length);
           }
@@ -295,9 +321,10 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
           const text = formatDriveListLabel(entry, Math.max(1, colW - 1), { tier: driveTier });
           buffer.drawText(colX, y, `${mark}${text}`, cellStyle, colW);
         } else {
-          const fitted = fitMiddle(entry.name, Math.max(2, colW - 1), { preserveExt: entry.kind === 'file' }).text;
+          const fitted = fitMiddle(entry.name, Math.max(2, colW - 2), { preserveExt: entry.kind === 'file' }).text;
           buffer.drawText(colX, y, mark, cellStyle, 1);
-          buffer.drawText(colX + 1, y, fitted, nameStyle, Math.max(0, colW - 1));
+          buffer.drawText(colX + 1, y, prefix, cellStyle, 1);
+          buffer.drawText(colX + 2, y, fitted, nameStyle, Math.max(0, colW - 2));
         }
       }
     }

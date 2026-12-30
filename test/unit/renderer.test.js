@@ -5,7 +5,7 @@ import { sgrTransition, resolveColorMode, shouldUseVsCodeCyanBg, VGA_PALETTE, SY
 import { ScreenBuffer } from '../../src/renderer/screen-buffer.js';
 import { ScreenRenderer } from '../../src/renderer/screen-renderer.js';
 import { buildCurtainFrame, playOpenCurtain, playCloseCurtain, shouldAnimate } from '../../src/renderer/curtain-animation.js';
-import { renderMainScreen } from '../../src/ui/views/MainScreenView.js';
+import { entryPrefixSymbol, renderMainScreen } from '../../src/ui/views/MainScreenView.js';
 import { renderMcdView } from '../../src/ui/views/McdSpatialView.js';
 import { renderConfirmModal } from '../../src/ui/modals/CommonModals.js';
 
@@ -18,6 +18,11 @@ test('mdir and nc themes strictly use standard ANSI 16 colors and preserve curso
     }
     assert.equal(theme.cursorSelectedFg, 'yellowBright');
     assert.equal(theme.cursorSelectedBg, theme.cursorBg);
+    for (const depthKey of ['mcdDepth1', 'mcdDepth2', 'mcdDepth3', 'mcdDepth4', 'mcdDepth5']) {
+      const fg = theme[depthKey];
+      assert.notEqual(fg, theme.mcdBg, `${name}.${depthKey} must not match mcdBg`);
+      assert.notEqual(`${fg}Bright`, theme.mcdBg, `${name}.${depthKey} bold-bright must not match mcdBg`);
+    }
   }
 });
 
@@ -194,11 +199,15 @@ test('mdir theme matches reference screenshots and disables inverse double-flip 
   assert.equal(modalBuf.getCell(24, 14).inverse, false);
 });
 
-test('colorMode keeps ANSI 16-color default on non-Windows and uses exact VGA RGB on Windows', () => {
+test('colorMode uses exact VGA RGB on Windows and modern terminals (including SSH xterm-256color) and falls back to ansi16', () => {
   assert.equal(resolveColorMode('auto', {}, 'linux'), 'ansi16');
   assert.equal(resolveColorMode('auto', {}, 'darwin'), 'ansi16');
+  assert.equal(resolveColorMode('auto', { TERM: 'linux' }, 'linux'), 'ansi16');
   assert.equal(resolveColorMode('auto', { TERM: 'dumb' }, 'win32'), 'ansi16');
+  assert.equal(resolveColorMode('auto', { TERM: 'xterm-256color' }, 'linux'), 'vga');
+  assert.equal(resolveColorMode('auto', { COLORTERM: 'truecolor' }, 'linux'), 'vga');
   assert.equal(resolveColorMode('auto', {}, 'win32'), 'vga');
+  assert.equal(resolveColorMode('ansi16', { TERM: 'xterm-256color' }, 'linux'), 'ansi16');
   assert.equal(resolveColorMode('ansi16', {}, 'win32'), 'ansi16');
   assert.equal(resolveColorMode('vga', {}, 'linux'), 'vga');
 
@@ -271,4 +280,46 @@ test('MainScreenView displays [한] / [영] IME badge in status bar and hides it
   const nullBuf = renderWithIme(null);
   assert.ok(!nullBuf.toPlainLines()[22].includes('[한]'));
   assert.ok(!nullBuf.toPlainLines()[22].includes('[영]'));
+});
+
+test('MainScreenView renders mc-style prefix symbols for directories, symlinks, hardlinks, and executables', () => {
+  assert.equal(entryPrefixSymbol({ kind: 'parent', name: '..' }), '/');
+  assert.equal(entryPrefixSymbol({ kind: 'directory', name: 'src' }), '/');
+  assert.equal(entryPrefixSymbol({ kind: 'symlink', name: 'link-dir', linkTargetKind: 'directory' }), '~');
+  assert.equal(entryPrefixSymbol({ kind: 'symlink', name: 'link-file' }), '@');
+  assert.equal(entryPrefixSymbol({ kind: 'symlink', name: 'broken', error: new Error('ENOENT') }), '!');
+  assert.equal(entryPrefixSymbol({ kind: 'file', name: 'hard.txt', nlink: 2 }), '&');
+  assert.equal(entryPrefixSymbol({ kind: 'file', name: 'run.sh', isExecutable: true, nlink: 1 }), '*');
+  assert.equal(entryPrefixSymbol({ kind: 'file', name: 'plain.txt', isExecutable: false, nlink: 1 }), ' ');
+  assert.equal(entryPrefixSymbol({ kind: 'file', name: 'pipe', mode: 0o010644 }), '|');
+  assert.equal(entryPrefixSymbol({ kind: 'file', name: 'sock', mode: 0o140755 }), '=');
+  assert.equal(entryPrefixSymbol({ kind: 'drive', name: 'C:' }), '');
+
+  const theme = resolveTheme('mdir');
+  const buf = new ScreenBuffer(80, 20);
+  renderMainScreen(buf, {
+    location: { scheme: 'local', rootId: '/', path: '/tmp' },
+    displayPath: '/tmp',
+    columnMode: 1,
+    visibleEntries: [
+      { kind: 'directory', name: 'work', path: '/tmp/work', size: 0 },
+      { kind: 'file', name: 'tool.py', path: '/tmp/tool.py', size: 100, isExecutable: true, nlink: 1 },
+      { kind: 'file', name: 'linked.txt', path: '/tmp/linked.txt', size: 50, isExecutable: false, nlink: 2 },
+      { kind: 'symlink', name: 'sym', path: '/tmp/sym', size: 4 },
+      { kind: 'symlink', name: 'symdir', path: '/tmp/symdir', size: 4, linkTargetKind: 'directory' },
+      { kind: 'symlink', name: 'dead', path: '/tmp/dead', size: 4, error: new Error('ENOENT') },
+      { kind: 'file', name: 'note.txt', path: '/tmp/note.txt', size: 10, isExecutable: false, nlink: 1 },
+    ],
+    cursor: 0,
+    selection: new Set(['/tmp/tool.py']),
+  }, theme);
+
+  const lines = buf.toPlainLines();
+  assert.ok(lines[3].startsWith(' /work'));
+  assert.ok(lines[4].startsWith('►*tool.py'));
+  assert.ok(lines[5].startsWith(' &linked.txt'));
+  assert.ok(lines[6].startsWith(' @sym'));
+  assert.ok(lines[7].startsWith(' ~symdir'));
+  assert.ok(lines[8].startsWith(' !dead'));
+  assert.ok(lines[9].startsWith('  note.txt'));
 });

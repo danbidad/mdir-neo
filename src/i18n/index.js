@@ -39,7 +39,7 @@ const HELP_TEXT = Object.freeze({
   mm --install-shell                 Install m and mcd shell functions into your shell profile
   mm --uninstall-shell               Remove m and mcd shell functions from your shell profile
   mm --theme mdir|nc                 Set color theme (default: mdir)
-  mm --color-mode auto|ansi16|vga    Set color mode (default: auto; ansi16 on non-Windows, VGA RGB on Windows)
+  mm --color-mode auto|ansi16|vga    Set color mode (default: auto; VGA RGB on modern/Windows terminals, ansi16 fallback)
   mm --lang en|ko|ja|zh|es|fr|de     Set display language (default: auto-detect)
   mm --no-animation                  Disable open/close curtain and MCD scroll animations
   mm --print-cwd-file <path>         Write the final local directory path to a file on exit
@@ -54,7 +54,7 @@ const HELP_TEXT = Object.freeze({
   mm --install-shell                 현재 셸 프로필에 m·mcd 함수 등록
   mm --uninstall-shell               셸 프로필에서 m·mcd 함수 제거
   mm --theme mdir|nc                 테마 지정 (기본: mdir)
-  mm --color-mode auto|ansi16|vga    색상 출력 모드 (기본: auto — 비-Windows는 ansi16, Windows는 VGA RGB)
+  mm --color-mode auto|ansi16|vga    색상 출력 모드 (기본: auto — 현대/Windows 터미널은 VGA RGB, 구형 터미널은 ansi16)
   mm --lang en|ko|ja|zh|es|fr|de     표시 언어 지정 (기본: 시스템 언어 자동 감지)
   mm --no-animation                  시작·종료 개폐 연출 및 MCD 스크롤 애니메이션 생략
   mm --print-cwd-file <경로>         종료 시 마지막 로컬 폴더 경로 기록

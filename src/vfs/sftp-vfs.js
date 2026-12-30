@@ -242,6 +242,8 @@ export class SftpVfs {
         const fullPath = posix.join(dirPath, name);
         const mode = item.attrs?.mode ?? 0;
         const kind = sftpModeKind(mode);
+        const parsedNlink = Number(item.longname?.trim().split(/\s+/)[1]);
+        const nlink = Number.isInteger(parsedNlink) && parsedNlink > 0 ? parsedNlink : 1;
         const format = kind === 'file'
           ? [...SFTP_ARCHIVE_EXTS].find(([ext]) => name.toLowerCase().endsWith(`.${ext}`))?.[1]
           : undefined;
@@ -252,6 +254,7 @@ export class SftpVfs {
           size: Number(item.attrs?.size ?? 0),
           mtimeMs: Number(item.attrs?.mtime ?? 0) * 1000,
           mode,
+          nlink,
           isHidden: name.startsWith('.'),
           isExecutable: kind === 'file' && Boolean(mode & 0o111),
           isReadOnly: (mode & 0o222) === 0,
