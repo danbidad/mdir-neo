@@ -1,0 +1,10 @@
+node_modules/
+*.tgz
+HANDOFF.md
+.brainstorm/
+.memory/
+.vscode/
+converted/
+original/
+구현해야 할 기능들.txt
+/*.txt

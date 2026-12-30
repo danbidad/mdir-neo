@@ -1,0 +1,212 @@
+/**
+ * 5-environment MDIR shortcut resolver.
+ * Primary shortcuts: Shift + A-Z / Shift + 0-7 or 9 / ~ / symbol keys (*, +, -, /, =, ,, etc.)
+ * Unified modifiers: Shift, Alt, Ctrl (excluding 6 colliding terminal Ctrl keys).
+ * Function keys: F1..F12 (modifier-agnostic duplicate aliases).
+ */
+
+export const CTRL_EXCLUDED = Object.freeze(new Set(['c', 'h', 'i', 'j', 'm', '[']));
+
+export const SHIFT_NUMBER_TO_SLOT = Object.freeze({
+  '!': '1', '@': '2', '#': '3', '$': '4', '%': '5',
+  '^': '6', '&': '7', '(': '9', ')': '0',
+  '~': '~',
+});
+
+export const LETTER_ACTIONS = Object.freeze({
+  // File operations
+  c: 'clipboard-copy',
+  x: 'clipboard-cut',
+  v: 'clipboard-paste',
+  m: 'move',
+  d: 'delete',
+  r: 'rename',
+  k: 'mkdir',
+  p: 'view',
+  e: 'edit',
+  a: 'archive-menu',
+  i: 'attributes',
+  // Navigation
+  t: 'mcd',
+  g: 'dir-picker',
+  b: 'bookmarks',
+  h: 'history',
+  n: 'sftp',
+  f: 'find',
+  // List & System
+  s: 'sort-menu',
+  w: 'columns-cycle',
+  z: 'toggle-hidden',
+  u: 'toggle-all',
+  l: 'next-match',
+  j: 'job-menu',
+  y: 'my-menu',
+  o: 'setup',
+  q: 'quit',
+});
+
+export const FKEY_ACTIONS = Object.freeze({
+  f1: 'help',
+  f2: 'rename',
+  f3: 'view',
+  f4: 'edit',
+  f5: 'copy',
+  f6: 'move',
+  f7: 'mkdir',
+  f8: 'delete',
+  f9: 'pulldown-menu',
+  f10: 'mcd',
+  f11: 'bookmarks',
+  f12: 'quit',
+});
+
+export const NAV_KEYS = Object.freeze({
+  up: 'up',
+  down: 'down',
+  left: 'left',
+  right: 'right',
+  pageup: 'page-up',
+  pagedown: 'page-down',
+  home: 'home',
+  end: 'end',
+});
+
+/**
+ * Resolve a workspace slot key (`~`, `1`..`7`, `9`, `0`) from a NormalizedKeyEvent.
+ * Plain digits `0`..`9` without modifiers are NOT workspace keys (they are jump search).
+ */
+export function resolveWorkspaceSlot(ev) {
+  if (!ev) return null;
+  if (ev.key === '~' || (ev.key === '`' && (ev.shift || ev.alt || ev.ctrl))) return '~';
+  if (Object.hasOwn(SHIFT_NUMBER_TO_SLOT, ev.key)) return SHIFT_NUMBER_TO_SLOT[ev.key];
+  if (/^[0-79]$/.test(ev.key) && (ev.shift || ev.alt || ev.ctrl)) return ev.key;
+  return null;
+}
+
+/**
+ * Resolve a unified Shift / Alt / Ctrl + A..Z command letter.
+ * Returns lowercase letter or null if not a modified command letter (or excluded Ctrl).
+ * Pass `{ allowAllCtrl: true }` on dedicated non-typing screens (e.g. Setup, Viewer)
+ * where Ctrl+S / Ctrl+Q should also match alongside Shift and Alt.
+ */
+export function resolveCommandLetter(ev, { allowAllCtrl = false } = {}) {
+  if (!ev || !/^[a-z]$/.test(ev.key)) return null;
+  if (!allowAllCtrl && ev.ctrl && !ev.alt && !ev.shift && CTRL_EXCLUDED.has(ev.key)) return null;
+  if (ev.shift || ev.alt || ev.ctrl) return ev.key;
+  return null;
+}
+
+const CJK_CHAR_RE = /^[\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Bopomofo}]$/u;
+
+export function isCjkChar(key) {
+  return typeof key === 'string' && CJK_CHAR_RE.test(key);
+}
+
+/**
+ * Returns true if the key event should start or continue instant jump search.
+ * Accepts ASCII alphanumeric (plus `.`, `_`, `-` while search is active) and CJK characters.
+ */
+export function isJumpSearchChar(ev, { searchActive = false } = {}) {
+  if (!ev || ev.ctrl || ev.alt || ev.meta) return false;
+  if (isCjkChar(ev.key)) return true;
+  if (ev.shift) return false;
+  return searchActive ? /^[a-z0-9._-]$/.test(ev.key) : /^[a-z0-9]$/.test(ev.key);
+}
+
+/**
+ * Resolve a key event in the main file list screen.
+ * Returns `{ type, ... }` or `null`.
+ */
+export function resolveFileListKey(ev, { searchActive = false } = {}) {
+  if (!ev) return null;
+
+  // 1. Jump search active mode
+  if (searchActive) {
+    if (ev.key === 'escape') return { type: 'cancel-search' };
+    if (ev.key === 'backspace' && !ev.ctrl) return { type: 'search-backspace' };
+    if (ev.key === 'f9') return { type: FKEY_ACTIONS.f9 };
+    if (isJumpSearchChar(ev, { searchActive: true })) {
+      return { type: 'jump-search', text: ev.key };
+    }
+    if (ev.key === '[') return { type: 'prev-match' };
+    if (ev.key === ']') return { type: 'next-match' };
+    const cmdLetter = resolveCommandLetter(ev);
+    if (cmdLetter === 'l') return { type: 'next-match' };
+    // Any other navigation/enter/command key cancels search and executes immediately.
+    const next = resolveFileListKey(ev, { searchActive: false });
+    return next ? { ...next, clearSearch: true } : null;
+  }
+
+  // 2. Non-search Ctrl+L forces full screen redraw (Spec 7 D5)
+  if (ev.key === 'l' && ev.ctrl && !ev.alt && !ev.shift) {
+    return { type: 'force-redraw' };
+  }
+
+  // 3. Plain lowercase a-z, 0-9, or CJK character starts instant jump search
+  if (isJumpSearchChar(ev, { searchActive: false })) {
+    return { type: 'jump-search', text: ev.key };
+  }
+
+  // 4. Function keys (F1..F12, modifier-agnostic)
+  if (Object.hasOwn(FKEY_ACTIONS, ev.key)) {
+    return { type: FKEY_ACTIONS[ev.key] };
+  }
+
+  // 5. Navigation keys (Alt+Left / Alt+Right browse directory history)
+  if (ev.alt && !ev.ctrl && !ev.shift) {
+    if (ev.key === 'left') return { type: 'history-back' };
+    if (ev.key === 'right') return { type: 'history-forward' };
+  }
+  if (Object.hasOwn(NAV_KEYS, ev.key)) {
+    return { type: NAV_KEYS[ev.key] };
+  }
+
+  // 6. Enter variants: Shift/Ctrl/Alt+Enter inserts filename to cmdline; plain Enter opens
+  if (ev.key === 'enter') {
+    if (ev.shift || ev.ctrl || ev.alt) return { type: 'insert-filename' };
+    return { type: 'open' };
+  }
+
+  // 7. Workspace slots (~, Shift+1..0, Alt/Ctrl+1..0)
+  const slot = resolveWorkspaceSlot(ev);
+  if (slot !== null) {
+    return { type: 'workspace-slot', slot };
+  }
+
+  // 8. Unified Shift/Alt/Ctrl + A..Z
+  const letter = resolveCommandLetter(ev);
+  if (letter && Object.hasOwn(LETTER_ACTIONS, letter)) {
+    return { type: LETTER_ACTIONS[letter] };
+  }
+
+  // 9. Symbol & special keys
+  switch (ev.key) {
+    case 'space': return { type: 'toggle-selection' };
+    case '*': return { type: 'invert-selection' };
+    case '+': return { type: 'select-pattern' };
+    case '-': return { type: 'deselect-pattern' };
+    case '/': return { type: 'find' };
+    case '[': return { type: 'prev-match' };
+    case ']': return { type: 'next-match' };
+    case '<': return { type: 'history-back' };
+    case '>': return { type: 'history-forward' };
+    case '=': return { type: 'invert-selection' };
+    case ',': return { type: 'insert-filename' };
+    case 'tab': return { type: 'toggle-cmdline' };
+    case 'backspace':
+      if (ev.ctrl) return { type: 'history-back' };
+      return { type: 'parent' };
+    case '.': return { type: 'parent' };
+    case '\\': return { type: 'root' };
+    case '?': return { type: 'help' };
+    case 'insert':
+      if (ev.ctrl) return { type: 'clipboard-copy' };
+      if (ev.shift) return { type: 'clipboard-paste' };
+      return { type: 'toggle-selection' };
+    case 'delete':
+      if (ev.shift) return { type: 'clipboard-cut' };
+      return { type: 'delete' };
+    case 'escape': return { type: 'escape' };
+    default: return null;
+  }
+}

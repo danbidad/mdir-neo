@@ -1,0 +1,205 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { parseKeys } from '../../src/input/key-parser.js';
+import { CTRL_EXCLUDED, resolveFileListKey, resolveWorkspaceSlot } from '../../src/input/keymap.js';
+import { WorkspaceManager } from '../../src/core/workspaces.js';
+import { localLocation } from '../../src/vfs/uri.js';
+
+const keyOf = raw => parseKeys(raw, { flushEscape: true }).events[0];
+
+test('Shift+A..Z unified with Alt/Ctrl while excluding 6 colliding terminal Ctrl keys', () => {
+  // Shift+C / X / V -> 21st-century file clipboard
+  assert.equal(resolveFileListKey(keyOf('C')).type, 'clipboard-copy');
+  assert.equal(resolveFileListKey(keyOf('X')).type, 'clipboard-cut');
+  assert.equal(resolveFileListKey(keyOf('V')).type, 'clipboard-paste');
+  assert.equal(resolveFileListKey(keyOf('P')).type, 'view');
+  assert.equal(resolveFileListKey(keyOf('I')).type, 'attributes');
+  assert.equal(resolveFileListKey(keyOf('A')).type, 'archive-menu');
+  assert.equal(resolveFileListKey(keyOf('J')).type, 'job-menu');
+  assert.equal(resolveFileListKey(keyOf('Y')).type, 'my-menu');
+  assert.equal(resolveFileListKey(keyOf('O')).type, 'setup');
+  assert.equal(resolveFileListKey(keyOf('Q')).type, 'quit');
+
+  // Alt+K and Ctrl+K both map to mkdir just like Shift+K
+  assert.equal(resolveFileListKey(keyOf('K')).type, 'mkdir');
+  assert.equal(resolveFileListKey(keyOf('\x1bk')).type, 'mkdir');
+  assert.equal(resolveFileListKey(keyOf('\x0b')).type, 'mkdir');
+
+  // Ctrl+Q / Ctrl+S / Ctrl+Z are allowed in unified letter mapping
+  assert.equal(resolveFileListKey(keyOf('\x11')).type, 'quit'); // Ctrl+Q
+  assert.equal(resolveFileListKey(keyOf('\x13')).type, 'sort-menu'); // Ctrl+S
+  assert.equal(resolveFileListKey(keyOf('\x1a')).type, 'toggle-hidden'); // Ctrl+Z
+
+  // Colliding Ctrl keys must be excluded from unified letter mapping
+  for (const ch of ['c', 'h', 'i', 'j', 'm', '[']) {
+    assert.ok(CTRL_EXCLUDED.has(ch));
+  }
+  for (const ch of ['q', 's', 'z']) {
+    assert.equal(CTRL_EXCLUDED.has(ch), false);
+  }
+  assert.equal(resolveFileListKey(keyOf('\x03')), null); // Ctrl+C
+  assert.equal(resolveFileListKey(keyOf('\x0c')).type, 'force-redraw'); // Ctrl+L in non-search
+});
+
+test('F1..F12 modifier-agnostic aliases, selection shortcuts, and workspace keys', () => {
+  assert.equal(resolveFileListKey(keyOf('\x1b[24~')).type, 'quit'); // F12
+  assert.equal(resolveFileListKey(keyOf('\x1b[24;2~')).type, 'quit'); // Shift+F12
+  assert.equal(resolveFileListKey(keyOf('\x1b[24;5~')).type, 'quit'); // Ctrl+F12
+  assert.equal(resolveFileListKey(keyOf('=')).type, 'invert-selection');
+  assert.equal(resolveFileListKey(keyOf(',')).type, 'insert-filename');
+  assert.deepEqual(resolveFileListKey(keyOf('*')), { type: 'invert-selection' });
+  assert.deepEqual(resolveFileListKey(keyOf('U')), { type: 'toggle-all' });
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[2~')), { type: 'toggle-selection' }); // Insert
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[2;5~')), { type: 'clipboard-copy' }); // Ctrl+Insert
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[2;2~')), { type: 'clipboard-paste' }); // Shift+Insert
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[3;2~')), { type: 'clipboard-cut' }); // Shift+Delete
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[3~')), { type: 'delete' }); // Delete
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[1;3D')), { type: 'history-back' }); // Alt+Left
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[1;3C')), { type: 'history-forward' }); // Alt+Right
+  assert.deepEqual(resolveFileListKey(keyOf('<')), { type: 'history-back' });
+  assert.deepEqual(resolveFileListKey(keyOf('>')), { type: 'history-forward' });
+  assert.deepEqual(resolveFileListKey(keyOf('\x08')), { type: 'history-back' }); // Ctrl+Backspace (BS)
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[127;5u')), { type: 'history-back' }); // Ctrl+Backspace (CSI-u)
+  assert.deepEqual(resolveFileListKey(keyOf('\x7f')), { type: 'parent' }); // Plain Backspace (DEL)
+  assert.equal(resolveWorkspaceSlot(keyOf('~')), '~');
+  assert.equal(resolveWorkspaceSlot(keyOf('&')), '7');
+  assert.equal(resolveWorkspaceSlot(keyOf('(')), '9');
+  assert.equal(resolveWorkspaceSlot(keyOf(')')), '0');
+  assert.equal(resolveWorkspaceSlot(keyOf('\x1b8')), null); // Alt+8
+  assert.equal(resolveWorkspaceSlot(keyOf('\x1b[56;5u')), null); // Ctrl+8
+  // Plain digits 0-9 start jump search, not workspace switch
+  assert.equal(resolveWorkspaceSlot(keyOf('5')), null);
+  assert.equal(resolveFileListKey(keyOf('5')).type, 'jump-search');
+});
+
+test('Jump search keeps -, ., _ as search chars and exits cleanly on command keys', () => {
+  assert.equal(resolveFileListKey(keyOf('a'), { searchActive: false }).type, 'jump-search');
+  assert.equal(resolveFileListKey(keyOf('-'), { searchActive: true }).type, 'jump-search');
+  assert.equal(resolveFileListKey(keyOf('-'), { searchActive: false }).type, 'deselect-pattern');
+  assert.equal(resolveFileListKey(keyOf('L'), { searchActive: true }).type, 'next-match');
+  assert.deepEqual(resolveFileListKey(keyOf('['), { searchActive: true }), { type: 'prev-match' });
+  assert.deepEqual(resolveFileListKey(keyOf(']'), { searchActive: true }), { type: 'next-match' });
+  assert.deepEqual(resolveFileListKey(keyOf('['), { searchActive: false }), { type: 'prev-match' });
+  assert.deepEqual(resolveFileListKey(keyOf(']'), { searchActive: false }), { type: 'next-match' });
+  assert.deepEqual(resolveFileListKey(keyOf('/'), { searchActive: false }), { type: 'find' });
+  const cmdDuringSearch = resolveFileListKey(keyOf('D'), { searchActive: true });
+  assert.equal(cmdDuringSearch.type, 'delete');
+  assert.equal(cmdDuringSearch.clearSearch, true);
+});
+
+test('CJK characters (Hangul, Hiragana, Katakana, Han) enter and continue jump search', () => {
+  for (const ch of ['문', 'ㅊ', 'ㅃ', 'あ', 'カ', '文', '𠀀']) {
+    const start = resolveFileListKey(keyOf(ch), { searchActive: false });
+    assert.deepEqual(start, { type: 'jump-search', text: ch });
+    const cont = resolveFileListKey(keyOf(ch), { searchActive: true });
+    assert.deepEqual(cont, { type: 'jump-search', text: ch });
+  }
+  const shiftedHangul = resolveFileListKey({ ...keyOf('ㅃ'), shift: true }, { searchActive: false });
+  assert.deepEqual(shiftedHangul, { type: 'jump-search', text: 'ㅃ' });
+  assert.equal(resolveFileListKey(keyOf('\x1b문'), { searchActive: false }), null);
+  assert.equal(resolveFileListKey({ ...keyOf('문'), ctrl: true }, { searchActive: false }), null);
+});
+
+test('WorkspaceManager manages 10 slots (~, 1..7, 9=ARC, 0=SFTP) with home re-press & archive isolation', () => {
+  const launch = localLocation('/work/project', 'linux');
+  const mgr = new WorkspaceManager({
+    launchLocation: launch,
+    homeDir: '/home/user',
+    qcd: [null, { name: 'docs', path: '/work/docs' }],
+    platform: 'linux',
+  });
+
+  const slots = mgr.listSlots();
+  assert.equal(slots.length, 10);
+  assert.equal(slots.some(({ slot }) => slot === '8'), false);
+  assert.equal(mgr.activeSlot, '~');
+  assert.equal(mgr.badgeFor(), '[~]');
+
+  // Activate slot 1 -> opens bookmark home
+  const s1 = mgr.activateSlot('1');
+  assert.equal(s1.action, 'switch');
+  assert.equal(s1.location.path, '/work/docs');
+
+  // Move inside slot 1, switch back to ~, switch back to 1 -> path preserved!
+  mgr.current.location = localLocation('/work/docs/sub', 'linux');
+  const backTilde = mgr.activateSlot('~');
+  assert.equal(backTilde.location.path, '/work/project');
+  // Re-press ~ while active -> goes to $HOME
+  const homeTilde = mgr.activateSlot('~');
+  assert.equal(homeTilde.action, 'go-home');
+  assert.equal(homeTilde.location.path, '/home/user');
+
+  // Return to slot 1 -> restores /work/docs/sub, re-press 1 -> returns to /work/docs
+  assert.equal(mgr.activateSlot('1').location.path, '/work/docs/sub');
+  assert.equal(mgr.activateSlot('1').location.path, '/work/docs');
+
+  // Empty slot 2 requests registration; empty slot 0 requests SFTP connect
+  assert.equal(mgr.activateSlot('2').action, 'needs-register');
+  assert.equal(mgr.activateSlot('0').action, 'needs-sftp-connect');
+
+  // Opening archive mounts in dedicated slot 9 preserving caller slot 1 untouched
+  const arcLoc = { scheme: 'archive', rootId: 'test.zip', path: '/' };
+  mgr.openArchiveInSlot9(arcLoc, { format: 'zip' });
+  assert.equal(mgr.activeSlot, '9');
+  assert.equal(mgr.badgeFor(), '[9:ARC]');
+  assert.equal(mgr.getSlot('1').location.path, '/work/docs');
+
+  // Leaving archive returns to caller slot 1
+  const returned = mgr.leaveArchiveToCaller();
+  assert.equal(returned.slot, '1');
+});
+
+test('SetupView honors Shift/Alt/Ctrl trinity for Save (S) and Cancel (Q)', async () => {
+  const { SetupController } = await import('../../src/ui/views/SetupView.js');
+  const { DEFAULT_CONFIG } = await import('../../src/config/schema.js');
+  for (const raw of ['S', '\x1bs', '\x13']) { // Shift+S, Alt+S, Ctrl+S
+    const ctrl = new SetupController({ config: DEFAULT_CONFIG, envInfo: null });
+    assert.equal(ctrl.handleKey(keyOf(raw)).action, 'save');
+  }
+  for (const raw of ['Q', '\x1bq', '\x11']) { // Shift+Q, Alt+Q, Ctrl+Q
+    const ctrl = new SetupController({ config: DEFAULT_CONFIG, envInfo: null });
+    assert.equal(ctrl.handleKey(keyOf(raw)).action, 'cancel');
+  }
+});
+
+test('Combined modifier chords (Ctrl+Shift, Ctrl+Alt, Shift+Alt, Ctrl+Shift+Alt) work uniformly', async () => {
+  // File list: all multi-modifier combinations on C (including Ctrl+Shift+C) map to clipboard-copy
+  for (const raw of ['\x1b[99;6u', '\x1b\x03', '\x1bC', '\x1b[99;8u', '\x1b[27;6;67~']) {
+    assert.equal(resolveFileListKey(keyOf(raw)).type, 'clipboard-copy');
+  }
+  // Workspace slots with combined modifiers
+  assert.equal(resolveWorkspaceSlot(keyOf('\x1b[49;6u')), '1'); // Ctrl+Shift+1
+  assert.equal(resolveWorkspaceSlot(keyOf('\x1b!')), '1'); // Alt+Shift+1
+
+  // SetupView with combined modifiers
+  const { SetupController } = await import('../../src/ui/views/SetupView.js');
+  const { DEFAULT_CONFIG } = await import('../../src/config/schema.js');
+  for (const raw of ['\x1b[115;6u', '\x1bS', '\x1b\x13', '\x1b[115;8u']) {
+    const ctrl = new SetupController({ config: DEFAULT_CONFIG, envInfo: null });
+    assert.equal(ctrl.handleKey(keyOf(raw)).action, 'save');
+  }
+
+  // CommandLineController: Ctrl+Enter, Ctrl+Shift+Enter, Ctrl+Alt+J insert newline
+  const { CommandLineController } = await import('../../src/core/cmdline-controller.js');
+  for (const raw of ['\x1b[13;5u', '\x1b[13;6u', '\x1b\n']) {
+    const cmd = new CommandLineController();
+    cmd.focus();
+    cmd.handleKey(keyOf('a'));
+    const res = cmd.handleKey(keyOf(raw));
+    assert.equal(res.action, 'none');
+    assert.equal(cmd.lineCount, 2);
+  }
+
+  // EditorController: Ctrl+P / Ctrl+Shift+P / Ctrl+Alt+P format JSON
+  const { EditorController } = await import('../../src/ui/views/EditorView.js');
+  for (const raw of ['\x10', '\x1b[112;6u', '\x1b\x10']) {
+    const ed = new EditorController({ filePath: 'a.json', name: 'a.json', content: '{"a":1}' });
+    await ed.handleKey(keyOf(raw));
+    assert.ok(ed.buffer.getText().includes('\n'));
+  }
+
+  // TextEditorBuffer: Ctrl+Shift+C is recognized as copy even without selection
+  const { TextEditorBuffer } = await import('../../src/core/text-editor-buffer.js');
+  const buf = new TextEditorBuffer('hello');
+  assert.equal(buf.handleKey(keyOf('\x1b[99;6u'), { useSystemClipboard: false }), true);
+});
