@@ -21,68 +21,72 @@ export function buildPulldownCategories(context = {}) {
   return [
     { id: 'file', label: '파일', items: [
       menuItem('open', '열기 / 실행', 'Enter'),
-      menuItem('view', '보기 (뷰어)', 'F3 / Shift+P', !isFileCursor, needsFile),
-      menuItem('edit', '편집 (에디터)', 'F4 / Shift+E', !isFileCursor || archive,
+      menuItem('view', '보기 (뷰어)', 'F3 / Any+P', !isFileCursor, needsFile),
+      menuItem('edit', '편집 (에디터)', 'F4 / Any+E', !isFileCursor || archive,
         archive ? '압축 파일 내부에서는 편집할 수 없습니다.' : needsFile),
       { separator: true },
       menuItem('copy', '복사...', 'F5', !hasTarget, noTarget),
-      menuItem('move', '이동...', 'F6 / Shift+M', !hasTarget, noTarget),
-      menuItem('rename', '이름 변경...', 'F2 / Shift+R', !hasSelectableCursor, needsEntry),
-      menuItem('mkdir', '폴더 생성...', 'F7 / Shift+K'),
+      menuItem('move', '이동...', 'F6 / Any+M', !hasTarget, noTarget),
+      menuItem('rename', '이름 변경...', 'F2 / Any+R', !hasSelectableCursor, needsEntry),
+      menuItem('mkdir', '폴더 생성...', 'F7 / Any+K'),
       menuItem('delete', '삭제...', 'F8 / Del', !hasTarget, noTarget),
       { separator: true },
-      menuItem('clipboard-copy', '클립보드 복사', 'Shift+C / Ctrl+Ins', !hasTarget, noTarget),
-      menuItem('clipboard-cut', '클립보드 잘라내기', 'Shift+X / Shift+Del', !hasTarget, noTarget),
-      menuItem('clipboard-paste', '클립보드 붙여넣기', 'Shift+V / Shift+Ins', !hasClipboard, '클립보드가 비어 있습니다.'),
+      menuItem('clipboard-copy', '클립보드 복사', 'Any+C / Ctrl+Ins', !hasTarget, noTarget),
+      menuItem('clipboard-cut', '클립보드 잘라내기', 'Any+X / Shift+Del', !hasTarget, noTarget),
+      menuItem('clipboard-paste', '클립보드 붙여넣기', 'Any+V / Shift+Ins', !hasClipboard, '클립보드가 비어 있습니다.'),
       { separator: true },
-      menuItem('attributes', '속성 / 정보...', 'Shift+I', !hasSelectableCursor, needsEntry),
+      menuItem('attributes', '속성 / 정보...', 'Any+I', !hasSelectableCursor, needsEntry),
       menuItem('insert-filename', '파일명 명령줄 삽입', ',', !hasTarget, noTarget),
     ] },
     { id: 'select', label: '선택', items: [
       menuItem('toggle-selection', '현재 항목 선택/해제', 'Space / Ins', !hasSelectableCursor, '선택할 수 있는 항목이 아닙니다.'),
-      menuItem('toggle-all', '전체 선택 / 해제', 'Shift+U'),
+      menuItem('toggle-all', '전체 선택 / 해제', 'Any+U'),
       menuItem('invert-selection', '선택 반전', '* / ='),
       menuItem('select-same-ext', '같은 확장자 선택', '-', !isFileCursor, '파일 항목 위에서 사용할 수 있습니다.'),
       { separator: true },
       menuItem('select-pattern', '패턴으로 선택...', '+'),
       menuItem('deselect-pattern', '패턴으로 선택 해제...', '-'),
       { separator: true },
-      menuItem('find', '파일명 찾기...', 'Shift+F / /'),
-      menuItem('next-match', '다음 검색 일치', 'Shift+L / ]', !hasSearchBuffer, '진행 중인 검색어가 없습니다.'),
+      menuItem('find', '파일명 찾기...', 'Any+F / /'),
+      menuItem('next-match', '다음 검색 일치', '] / }', !hasSearchBuffer, '진행 중인 검색어가 없습니다.'),
     ] },
     { id: 'nav', label: '탐색', items: [
-      menuItem('parent', '상위 폴더로 이동', 'Bksp / .'),
+      menuItem('parent', '상위 폴더로 이동', 'Bksp'),
       menuItem('root', '루트 폴더로 이동', '\\'),
-      menuItem('dir-picker', '경로 직접 이동...', 'Shift+G'),
-      menuItem('history', '방문 히스토리...', 'Shift+H'),
+      menuItem('start-dir', '시작 폴더로 이동', '.'),
+      menuItem('dir-picker', '경로 직접 이동...', 'Any+G'),
+      menuItem('drive-menu', '드라이브 선택...', 'Any+D'),
+      menuItem('history', '방문 히스토리...', 'Any+H'),
       { separator: true },
-      menuItem('mcd', 'MCD 공간 지도', 'F10 / Shift+T'),
-      menuItem('bookmarks', '북마크...', 'F11 / Shift+B'),
-      menuItem('sftp', 'SFTP 원격 연결...', 'Shift+N'),
+      menuItem('mcd', 'MCD 공간 지도', 'F10 / Any+T'),
+      menuItem('bookmarks', '북마크...', 'F11 / Any+B'),
+      menuItem('sftp', 'SFTP 원격 연결...', 'Any+N'),
       { separator: true },
       workspaceItem('~', '임시 슬롯 (~) 전환', '~'),
-      workspaceItem('9', '압축 슬롯 (9) 전환', 'Shift+9'),
-      workspaceItem('0', 'SFTP 슬롯 (0) 전환', 'Shift+0'),
+      workspaceItem('9', '압축 슬롯 (9) 전환', 'Any+9'),
+      workspaceItem('0', 'SFTP 슬롯 (0) 전환', 'Any+0'),
     ] },
     { id: 'view', label: '보기', items: [
-      menuItem('sort-menu', '정렬 기준 메뉴...', 'Shift+S'),
-      menuItem('columns-cycle', `단수 순환 [${columns ? `${columns}단` : '자동'}]`, 'Shift+W'),
-      menuItem('toggle-hidden', `숨김 파일 표시 [${showHidden ? '켜짐' : '꺼짐'}]`, 'Shift+Z'),
+      menuItem('sort-menu', '정렬 기준 메뉴...', 'Any+S'),
+      menuItem('columns-cycle', `단수 순환 [${columns ? `${columns}단` : '자동'}]`, 'Any+W'),
+      menuItem('toggle-hidden', `숨김 파일 표시 [${showHidden ? '켜짐' : '꺼짐'}]`, 'Any+Z'),
       { separator: true },
-      menuItem('force-redraw', '화면 새로고침', 'Ctrl+L'),
+      menuItem('force-redraw', '화면 새로고침', ''),
     ] },
     { id: 'tools', label: '도구', items: [
-      menuItem('archive-menu', '압축 / 해제 메뉴...', 'Shift+A'),
+      menuItem('archive-menu', '압축 / 해제 메뉴...', 'Any+A'),
+      menuItem('link-menu', '링크 만들기 / 수정...', 'Shift+L', archive || scheme === 'sftp',
+        archive ? '압축 파일 내부에서는 링크를 만들 수 없습니다.' : 'SFTP 원격 경로에서는 아직 링크 기능을 지원하지 않습니다.'),
       { separator: true },
       menuItem('toggle-cmdline', '명령줄 포커스 전환', 'Tab'),
-      menuItem('job-menu', 'Job 메뉴...', 'Shift+J'),
-      menuItem('my-menu', 'mY 사용자 메뉴...', 'Shift+Y'),
+      menuItem('job-menu', 'Job 메뉴...', 'Any+J'),
+      menuItem('my-menu', 'mY 사용자 메뉴...', 'Any+Y'),
     ] },
     { id: 'system', label: '시스템', items: [
-      menuItem('setup', '환경 설정 (Setup)...', 'Shift+O'),
+      menuItem('setup', '환경 설정 (Setup)...', 'Any+O'),
       menuItem('help', '단축키 도움말...', 'F1 / ?'),
       { separator: true },
-      menuItem('quit', '종료', 'F12 / Shift+Q'),
+      menuItem('quit', '종료', 'F12 / Any+Q'),
     ] },
   ];
 }
@@ -91,6 +95,57 @@ function selectCategory(state, categoryIndex) {
   state.categoryIndex = categoryIndex;
   state.itemIndex = state.categories[categoryIndex]?.items.findIndex(item => !item.separator) ?? -1;
   state.scrollOffset = 0;
+}
+
+export function buildMcdPulldownCategories(context = {}) {
+  const { isRoot = false, isEllipsis = false, isSftp = false, showHidden = false, isMiller = false } = context;
+  const rootReason = '루트 폴더에서는 사용할 수 없습니다.';
+  const ellipsisReason = '폴더를 선택한 뒤 사용할 수 있습니다.';
+  const sftpReason = 'SFTP에서는 파일 목록에서 사용해 주세요.';
+  const noModDir = isRoot || isEllipsis || isSftp;
+  const noModReason = isSftp ? sftpReason : (isEllipsis ? ellipsisReason : rootReason);
+  const noTreeOp = isMiller || isSftp;
+  const treeReason = '공간 지도 화면에서 사용할 수 있습니다.';
+
+  return [
+    { id: 'folder', label: '폴더', items: [
+      menuItem('mcd-open', '현재 폴더로 이동', 'Enter'),
+      menuItem('mcd-size', '현재 폴더 크기 계산', 'F3', isEllipsis || isSftp, isSftp ? sftpReason : ellipsisReason),
+      menuItem('mcd-size-recursive', '하위 포함 전체 크기', 'Any+F3', isEllipsis || isSftp, isSftp ? sftpReason : ellipsisReason),
+      { separator: true },
+      menuItem('mcd-copy', '폴더 복사...', 'F5', noModDir, noModReason),
+      menuItem('mcd-move', '폴더 이동...', 'F6', noModDir, noModReason),
+      menuItem('mcd-rename', '폴더 이름 변경...', 'F2', noModDir, noModReason),
+      menuItem('mcd-mkdir', '새 하위 폴더...', 'F7 / Ins / Any+K', isEllipsis || isSftp, isSftp ? sftpReason : ellipsisReason),
+      menuItem('mcd-delete', '폴더 삭제...', 'F8 / Del', noModDir, noModReason),
+    ] },
+    { id: 'tree', label: '트리', items: [
+      menuItem('mcd-toggle-expand', '하위 폴더 열기/접기 토글', 'F4', noTreeOp, treeReason),
+      menuItem('mcd-expand', '하위 폴더 펼치기', '+', noTreeOp, treeReason),
+      menuItem('mcd-collapse', '하위 폴더 접기', '-', noTreeOp || isEllipsis, isEllipsis ? ellipsisReason : treeReason),
+      { separator: true },
+      menuItem('mcd-toggle-hidden', `숨김/시스템 폴더 [${showHidden ? '켜짐' : '꺼짐'}]`, 'Any+Z', noTreeOp, treeReason),
+      menuItem('mcd-rescan', '디스크 재스캔', 'Any+R', noTreeOp, treeReason),
+    ] },
+    { id: 'nav', label: '이동', items: [
+      menuItem('mcd-drive', '드라이브 선택...', 'Any+D'),
+      menuItem('mcd-bookmark', '북마크...', 'F11 / Any+B'),
+      { separator: true },
+      menuItem('mcd-home', '맨 위로', 'Home'),
+      menuItem('mcd-end', '맨 아래로', 'End'),
+      menuItem('mcd-pageup', '이전 페이지', 'PgUp'),
+      menuItem('mcd-pagedown', '다음 페이지', 'PgDn'),
+      { separator: true },
+      menuItem('mcd-diag-up', '대각선 위쪽 이동', 'Any+↑', noTreeOp, treeReason),
+      menuItem('mcd-diag-right', '대각선 오른쪽 이동', 'Any+→', noTreeOp, treeReason),
+    ] },
+    { id: 'system', label: '시스템', items: [
+      menuItem('mcd-help', 'MCD 단축키 도움말', 'F1'),
+      { separator: true },
+      menuItem('mcd-cancel', 'MCD 취소', 'F10 / Esc'),
+      menuItem('mcd-quit', '프로그램 종료', 'F12 / Any+Q'),
+    ] },
+  ];
 }
 
 export function createPulldownMenuState(categories, { categoryIndex = 0 } = {}) {

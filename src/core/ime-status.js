@@ -7,7 +7,7 @@ import { getConfigPaths } from '../config/paths.js';
 
 const runFile = promisify(execFile);
 const POLL_INTERVAL = 150;
-const HELPER_NAME = 'mdir-ime-monitor-v3';
+const HELPER_NAME = 'mdir-ime-monitor-v4';
 const CSC_CANDIDATES = ['Framework64', 'Framework'].map(dir =>
   path.win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'Microsoft.NET', dir, 'v4.0.30319', 'csc.exe'));
 
@@ -58,8 +58,6 @@ internal static class ImeMonitor {
         uint targetThread = GetWindowThreadProcessId(targetHwnd, out targetPid);
         string policy = args.Length > 0 && (args[0] == "free" || args[0] == "paused") ? args[0] : "en";
         string appliedPolicy = "";
-        long savedUserConv = -1;
-        bool forcedAscii = false;
         string last = null;
 
         var commands = new BlockingCollection<string>();
@@ -95,25 +93,12 @@ internal static class ImeMonitor {
                 currentPid == targetPid;
 
             if (quitting) {
-                if (targetAlive && appliedPolicy == "en" && forcedAscii && savedUserConv >= 0) {
-                    IntPtr ime = ImmGetDefaultIMEWnd(targetHwnd);
-                    long conv = ime == IntPtr.Zero ? -1 : ReadConversion(ime);
-                    if (conv >= 0 && conv != savedUserConv) SetConversion(ime, savedUserConv);
-                }
                 break;
             }
 
             if (targetAlive && foreground == targetHwnd) {
                 if (policy == "paused") {
-                    if (appliedPolicy != "paused") {
-                        if (appliedPolicy == "en" && forcedAscii && savedUserConv >= 0) {
-                            IntPtr ime = ImmGetDefaultIMEWnd(targetHwnd);
-                            long conv = ime == IntPtr.Zero ? -1 : ReadConversion(ime);
-                            if (conv >= 0 && conv != savedUserConv) SetConversion(ime, savedUserConv);
-                        }
-                        forcedAscii = false;
-                        appliedPolicy = "paused";
-                    }
+                    appliedPolicy = "paused";
                 } else {
                     IntPtr ime = ImmGetDefaultIMEWnd(targetHwnd);
                     long conv = ime == IntPtr.Zero ? -1 : ReadConversion(ime);
@@ -121,35 +106,17 @@ internal static class ImeMonitor {
                     if (conv >= 0) {
                         if (policy == "en") {
                             if (appliedPolicy != "en") {
-                                if (savedUserConv < 0 || appliedPolicy == "free" || appliedPolicy == "paused") {
-                                    savedUserConv = conv;
-                                }
                                 if (IsNonAscii(conv) && GetForegroundWindow() == targetHwnd) {
-                                    savedUserConv = conv;
                                     long ascii = ToAsciiConv(conv);
                                     if (SetConversion(ime, ascii)) {
                                         conv = ascii;
-                                        forcedAscii = true;
                                     }
-                                } else {
-                                    forcedAscii = false;
                                 }
                                 appliedPolicy = "en";
                             }
                             // While staying in "en", never re-force in the poll loop (read-only status).
                         } else if (policy == "free") {
-                            if (appliedPolicy != "free") {
-                                if (appliedPolicy == "en" && forcedAscii && savedUserConv >= 0 &&
-                                    IsNonAscii(savedUserConv) && conv != savedUserConv &&
-                                    GetForegroundWindow() == targetHwnd) {
-                                    if (SetConversion(ime, savedUserConv)) conv = savedUserConv;
-                                }
-                                forcedAscii = false;
-                                savedUserConv = conv;
-                                appliedPolicy = "free";
-                            } else {
-                                savedUserConv = conv;
-                            }
+                            appliedPolicy = "free";
                         }
                         mode = IsNonAscii(conv) ? "ko" : "en";
                     }
@@ -231,13 +198,7 @@ export function createImePolicyController({ adapter, onChange = () => {}, initia
   async function refresh() {
     if (disposed) return;
     if (policy === 'paused') {
-      if (appliedPolicy !== 'paused') {
-        if (appliedPolicy === 'en' && forcedAscii && saved !== null && adapter.isNonAscii(saved)) {
-          await adapter.write(saved);
-        }
-        forcedAscii = false;
-        appliedPolicy = 'paused';
-      }
+      appliedPolicy = 'paused';
       return;
     }
 
@@ -246,32 +207,15 @@ export function createImePolicyController({ adapter, onChange = () => {}, initia
     if (current !== null) {
       if (policy === 'en') {
         if (appliedPolicy !== 'en') {
-          if (saved === null || appliedPolicy === 'free' || appliedPolicy === 'paused') {
-            saved = current;
-          }
           if (adapter.isNonAscii(current)) {
-            saved = current;
             await adapter.write(adapter.ascii);
             current = adapter.ascii;
-            forcedAscii = true;
-          } else {
-            forcedAscii = false;
           }
           appliedPolicy = 'en';
         }
         // Stay read-only while remaining in 'en' so background polling never fights user toggles.
       } else {
-        if (appliedPolicy !== 'free') {
-          if (appliedPolicy === 'en' && forcedAscii && saved !== null && adapter.isNonAscii(saved) && current !== saved) {
-            await adapter.write(saved);
-            current = saved;
-          }
-          forcedAscii = false;
-          saved = current;
-          appliedPolicy = 'free';
-        } else {
-          saved = current;
-        }
+        appliedPolicy = 'free';
       }
     }
     emit(current === null ? null : adapter.isNonAscii(current) ? 'ko' : 'en');
@@ -312,11 +256,7 @@ export function createImePolicyController({ adapter, onChange = () => {}, initia
       if (disposed) return cleanup;
       disposed = true;
       clearTimeout(timer);
-      cleanup = Promise.resolve(inFlight).then(async () => {
-        if (appliedPolicy === 'en' && forcedAscii && saved !== null && adapter.isNonAscii(saved)) {
-          await adapter.write(saved);
-        }
-      }).catch(() => {});
+      cleanup = Promise.resolve(inFlight).catch(() => {});
       return cleanup;
     },
   };

@@ -58,7 +58,8 @@ export class TerminalInput extends EventEmitter {
     this.#active = true;
     this.#wasRaw = Boolean(this.#stdin.isRaw);
     try {
-      if (!this.#wasRaw) this.#stdin.setRawMode?.(true);
+      if (this.#stdin.isTTY) this.#stdin.setRawMode?.(true);
+      else if (!this.#wasRaw) this.#stdin.setRawMode?.(true);
       if (this.#stdout.isTTY) {
         this.#pasteEnabled = true;
         this.#stdout.write(PASTE_ON + FOCUS_ON);
@@ -69,6 +70,37 @@ export class TerminalInput extends EventEmitter {
     } catch (error) {
       this.pause();
       throw error;
+    }
+  }
+
+  /**
+   * Async handoff for spawning a child process that inherits stdin.
+   * Waits for Node's nextTick native TTY readStop before switching back to cooked mode,
+   * preventing Windows libuv from starting an orphaned blocking ReadConsoleW line-read thread.
+   */
+  async suspend() {
+    if (!this.#active) return;
+    this.#active = false;
+    this.#generation++;
+    clearTimeout(this.#timer);
+    this.#pending = '';
+    this.#decoder = new StringDecoder('utf8');
+    this.#stdin.off('data', this.#read);
+    this.#stdin.off('end', this.#end);
+    this.#stdin.pause();
+    const pasteEnabled = this.#pasteEnabled;
+    this.#pasteEnabled = false;
+    try {
+      if (pasteEnabled) this.#stdout.write(FOCUS_OFF + PASTE_OFF);
+      if (this.#stdin.isTTY) {
+        await new Promise(resolve => process.nextTick(resolve));
+      }
+    } finally {
+      try {
+        if (!this.#wasRaw) this.#stdin.setRawMode?.(false);
+      } finally {
+        owners.delete(this.#stdin);
+      }
     }
   }
 

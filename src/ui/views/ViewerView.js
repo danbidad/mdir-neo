@@ -132,7 +132,7 @@ export function renderViewerView(buffer, state, theme, { noColor = false } = {})
       buffer.fillRect(0, hintY, width, 1, hintStyle);
       const hint = kind === 'pdf'
         ? ' ←→/PgUp/PgDn 페이지 이동  ↑↓ 스크롤  / 검색  Esc/Q 닫기'
-        : ' ↑↓/PgUp/PgDn 탐색  Shift+X(F8) HEX  Shift+C(F9) 인코딩  Shift+W 줄바꿈  / 검색(n/N)  Shift+E(F4) 편집  Esc/Shift+Q 닫기';
+        : ' ↑↓/PgUp/PgDn 탐색  Any+X(F8) HEX  Any+C(F9) 인코딩  Any+W 줄바꿈  / 검색(n/N)  Any+E(F4) 편집  Esc/Any+Q 닫기';
       buffer.drawText(0, hintY, fitText(hint, width).text, hintStyle, width);
     }
   }

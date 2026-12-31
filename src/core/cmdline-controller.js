@@ -1,6 +1,6 @@
 import { TextEditorBuffer } from './text-editor-buffer.js';
 import { escapeShellArg } from './shell-escape.js';
-import { displayWidth, layoutLineViewport, padText } from '../ui/layout.js';
+import { displayWidth, padText } from '../ui/layout.js';
 
 /**
  * Multiline command-line input controller with Tab round-trip preservation,
@@ -150,11 +150,57 @@ export class CommandLineController {
     return { action: 'none' };
   }
 
-  /**
-   * Compute height (1..5 lines) when visible.
-   */
-  visibleHeight(maxLines = 5) {
-    return Math.max(1, Math.min(maxLines, this.#editor.lineCount));
+  #layoutVisualRows(textW) {
+    const rows = [];
+    const cursor = this.#editor.cursor;
+    const sel = this.#editor.getSelectionRange();
+    const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+    for (const [lineIdx, line] of this.#editor.lines.entries()) {
+      let start = 0, rowWidth = 0, wrapIdx = 0;
+      const push = end => {
+        const text = line.slice(start, end);
+        let selection = null;
+        if (sel && lineIdx >= sel.start.row && lineIdx <= sel.end.row) {
+          const a = lineIdx === sel.start.row ? sel.start.col : 0;
+          const b = lineIdx === sel.end.row ? sel.end.col : line.length;
+          const selected = [...segmenter.segment(text)].filter(g => start + g.index < b && start + g.index + g.segment.length > a);
+          if (selected.length) {
+            const first = selected[0].index;
+            const last = selected[selected.length - 1];
+            const selectedText = text.slice(first, last.index + last.segment.length);
+            selection = { x: displayWidth(text.slice(0, first)), text: selectedText, width: displayWidth(selectedText) };
+          }
+        }
+        rows.push({ lineIdx, wrapIdx: wrapIdx++, text, width: rowWidth, colStart: start, colEnd: end, selection });
+        start = end;
+        rowWidth = 0;
+      };
+      for (const { segment, index } of segmenter.segment(line)) {
+        const w = displayWidth(segment);
+        if (rowWidth > 0 && rowWidth + w > textW) push(index);
+        rowWidth += w;
+      }
+      push(line.length);
+      if (cursor.row === lineIdx && cursor.col === line.length && textW > 1 && rows[rows.length - 1].width >= textW) push(line.length);
+    }
+    let cursorVisualRow = rows.findIndex((row, i) => row.lineIdx === cursor.row && cursor.col >= row.colStart &&
+      (cursor.col < row.colEnd || (cursor.col === row.colEnd && (i + 1 === rows.length || rows[i + 1].lineIdx !== row.lineIdx))));
+    if (cursorVisualRow < 0) cursorVisualRow = 0;
+    const row = rows[cursorVisualRow];
+    let cursorVisualX = 0;
+    for (const g of segmenter.segment(row.text)) {
+      if (row.colStart + g.index + g.segment.length > cursor.col) break;
+      cursorVisualX += displayWidth(g.segment);
+    }
+    return { rows, cursorVisualRow, cursorVisualX };
+  }
+
+  /** Compute the visible height, including soft-wrapped rows when width is known. */
+  visibleHeight(maxLines = 3, { width, prompt = '$ ' } = {}) {
+    const count = Number.isFinite(width) && width > 0
+      ? this.#layoutVisualRows(Math.max(1, width - displayWidth(prompt))).rows.length
+      : this.#editor.lineCount;
+    return Math.max(1, Math.min(maxLines, count));
   }
 
   /**
@@ -162,51 +208,64 @@ export class CommandLineController {
    */
   render(buffer, theme, { y, height, prompt = '$ ', noColor = false } = {}) {
     const width = buffer.width;
-    const lines = this.#editor.lines;
-    const cursor = this.#editor.cursor;
-    const sel = this.#editor.getSelectionRange();
+    const focused = this.#focused;
 
-    if (cursor.row < this.#scrollTop) this.#scrollTop = cursor.row;
-    if (cursor.row >= this.#scrollTop + height) this.#scrollTop = cursor.row - height + 1;
+    const promptW = displayWidth(prompt);
+    const textW = Math.max(1, width - promptW);
+    const { rows, cursorVisualRow, cursorVisualX } = this.#layoutVisualRows(textW);
+    if (cursorVisualRow < this.#scrollTop) this.#scrollTop = cursorVisualRow;
+    if (cursorVisualRow >= this.#scrollTop + height) this.#scrollTop = cursorVisualRow - height + 1;
+    this.#scrollTop = Math.max(0, Math.min(this.#scrollTop, Math.max(0, rows.length - height)));
 
-    const baseStyle = { fg: theme.cmdFg, bg: theme.cmdBg };
-    const promptStyle = { fg: theme.cmdPromptFg, bg: theme.cmdBg, bold: true };
+    const inactiveFg = theme.cmdInactiveFg ?? 'blackBright';
+    const inactivePromptFg = theme.cmdInactivePromptFg ?? 'blackBright';
+    const baseStyle = { fg: focused ? theme.cmdFg : inactiveFg, bg: theme.cmdBg };
+    const promptStyle = {
+      fg: focused ? theme.cmdPromptFg : inactivePromptFg,
+      bg: theme.cmdBg,
+      bold: focused,
+    };
+    const inactiveCursorStyle = { fg: inactiveFg, bg: theme.cmdBg, inverse: true };
     const selStyle = { fg: theme.modalSelectionFg, bg: theme.modalSelectionBg, inverse: Boolean(noColor) };
 
     buffer.fillRect(0, y, width, height, baseStyle);
 
-    const promptW = displayWidth(prompt);
-    const textW = Math.max(1, width - promptW);
     let cursorPos = null;
 
     for (let i = 0; i < height; i++) {
-      const lineIdx = this.#scrollTop + i;
-      if (lineIdx >= lines.length) break;
+      const visualIdx = this.#scrollTop + i;
+      const vRow = rows[visualIdx];
+      if (!vRow) break;
       const rowY = y + i;
-      const prefix = lineIdx === 0 ? prompt : padText('· ', promptW);
+      const prefix = vRow.wrapIdx > 0 ? ' '.repeat(promptW)
+        : vRow.lineIdx === 0 ? prompt : padText('\u00b7 ', promptW);
       buffer.drawText(0, rowY, prefix, promptStyle, promptW);
-
-      const line = lines[lineIdx];
-      const hasSel = sel && lineIdx >= sel.start.row && lineIdx <= sel.end.row;
-      const sCol = lineIdx === sel?.start.row ? sel.start.col : 0;
-      const eCol = lineIdx === sel?.end.row ? sel.end.col : line.length;
-      const vp = layoutLineViewport(line, textW, {
-        cursorCol: lineIdx === cursor.row ? cursor.col : 0,
-        scrollCells: lineIdx === cursor.row ? null : 0,
-        selStart: hasSel ? sCol : null,
-        selEnd: hasSel ? eCol : null,
-      });
-      buffer.drawText(promptW, rowY, vp.text, baseStyle, textW);
-      if (vp.selection) {
-        buffer.drawText(promptW + vp.selection.x, rowY, vp.selection.text, selStyle, vp.selection.width);
+      buffer.drawText(promptW, rowY, vRow.text, baseStyle, textW);
+      if (focused && vRow.selection) {
+        buffer.drawText(promptW + vRow.selection.x, rowY, vRow.selection.text, selStyle, vRow.selection.width);
       }
 
-      if (this.#focused && lineIdx === cursor.row) {
-        cursorPos = {
-          visible: true,
-          x: Math.min(width - 1, promptW + vp.cursorX),
-          y: rowY,
-        };
+      if (visualIdx === cursorVisualRow) {
+        const cx = Math.min(width - 1, promptW + cursorVisualX);
+        if (focused) {
+          cursorPos = {
+            visible: true,
+            x: cx,
+            y: rowY,
+          };
+        } else {
+          const cell = buffer.getCell(cx, rowY);
+          if (cell?.width === 0 && cx > 0) {
+            const lead = buffer.getCell(cx - 1, rowY);
+            if (lead?.width === 2) {
+              buffer.setCell(cx - 1, rowY, lead.char, 2, inactiveCursorStyle);
+            } else {
+              buffer.setCell(cx, rowY, cell.char, cell.width || 1, inactiveCursorStyle);
+            }
+          } else if (cell) {
+            buffer.setCell(cx, rowY, cell.char, cell.width || 1, inactiveCursorStyle);
+          }
+        }
       }
     }
     return cursorPos;

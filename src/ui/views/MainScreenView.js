@@ -138,8 +138,10 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
   const { width, height } = buffer;
   const box = getBoxChars('single', ascii);
   const scheme = model.location?.scheme ?? 'local';
+  const cmdFocused = Boolean(model.cmdline?.focused);
   const showCmd = Boolean(model.cmdline?.focused || model.cmdline?.hasContent);
-  const cmdBarHeight = showCmd ? model.cmdline.visibleHeight(Math.min(5, Math.max(1, height - 8))) : 0;
+  const prompt = scheme === 'sftp' ? 'sftp$ ' : '$ ';
+  const cmdBarHeight = showCmd ? model.cmdline.visibleHeight(Math.min(3, Math.max(1, height - 8)), { width, prompt }) : 0;
   const layout = computeMainLayout(width, height, { cmdBarHeight });
 
   // Explicit full-screen background fill (Spec 1 D9: safe on light IDE themes)
@@ -209,7 +211,11 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
 
   // === GRID GEOMETRY ===
   const entries = model.visibleEntries ?? [];
-  const grid = fileGrid(entries.length, width, layout.gridHeight, model.columnMode ?? 'auto', { verticalDivider: true });
+  const baseLayout = cmdBarHeight > 0 ? computeMainLayout(width, height, { cmdBarHeight: 0 }) : layout;
+  const grid = fileGrid(entries.length, width, layout.gridHeight, model.columnMode ?? 'auto', {
+    verticalDivider: true,
+    autoRows: baseLayout.gridHeight,
+  });
   const cursor = Math.max(0, Math.min(model.cursor ?? 0, Math.max(0, entries.length - 1)));
   const start = pageStart(cursor, grid.capacity);
 
@@ -258,7 +264,8 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
       const isSelected = Boolean(model.selection?.has(entry.path));
       const isCut = Boolean(cutPaths && entry.path && cutPaths.has(normCutKey(entry.path)));
 
-      let fg = theme[entryColorKey(entry)] ?? theme.text;
+      const entryFg = theme[entryColorKey(entry)] ?? theme.text;
+      let fg = entryFg;
       let bg = theme.background;
       // Authentic DOS/MDIR 16-color palette has no bold attribute; bold causes terminals
       // to promote dark yellow (brown) drives to yellowBright and black cursor fg to gray.
@@ -266,28 +273,49 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
       let inverse = false;
       let underline = false;
       const strikethrough = isCut;
+      const hiddenFg = theme.hidden ?? 'blackBright';
+      const isDimEntry = entryFg === hiddenFg;
+      const activeCursorBg = theme.name === 'mdir'
+        ? (isDimEntry
+          ? theme.text
+          : (entryFg && entryFg !== theme.background && entryFg !== theme.cursorFg ? entryFg : theme.cursorBg))
+        : theme.cursorBg;
+      const activeCursorFg = (theme.name === 'mdir' && isDimEntry)
+        ? hiddenFg
+        : theme.cursorFg;
 
       if (isCursor && isSelected) {
-        fg = theme.cursorSelectedFg;
-        bg = theme.cursorSelectedBg;
+        if (cmdFocused) {
+          fg = theme.cursorInactiveSelectedFg ?? theme.cursorSelectedFg;
+          bg = theme.cursorInactiveSelectedBg ?? 'blackBright';
+        } else {
+          bg = activeCursorBg;
+          fg = bg === theme.cursorSelectedFg ? theme.cursorFg : theme.cursorSelectedFg;
+        }
         inverse = Boolean(noColor);
         underline = true;
       } else if (isCursor) {
-        fg = theme.cursorFg;
-        bg = theme.cursorBg;
+        if (cmdFocused) {
+          fg = theme.cursorInactiveFg ?? 'black';
+          bg = theme.cursorInactiveBg ?? 'blackBright';
+        } else {
+          bg = activeCursorBg;
+          fg = activeCursorFg;
+        }
         inverse = Boolean(noColor);
       } else if (isSelected) {
         fg = theme.selection;
         underline = true;
       } else if (isCut) {
-        fg = theme.hidden ?? 'blackBright';
+        fg = hiddenFg;
       }
 
-      const cellStyle = { fg, bg, bold, inverse, underline, strikethrough: false };
-      const nameStyle = strikethrough ? { ...cellStyle, strikethrough: true } : cellStyle;
+      const cellStyle = { fg, bg, bold, inverse, underline: false, strikethrough: false };
+      const nameStyle = { ...cellStyle, underline, strikethrough };
+      const prefixStyle = (isSelected || (isCursor && (cmdFocused || bg === hiddenFg))) ? nameStyle : { ...cellStyle, fg: hiddenFg };
       if (isCursor) buffer.fillRect(colX, y, colW, 1, cellStyle);
 
-      const mark = isSelected ? '►' : ' ';
+      const mark = isSelected ? (ascii ? '*' : '✓') : ' ';
       const prefix = entryPrefixSymbol(entry);
       if (grid.columns === 1) {
         // Authentic MDIR III 1-column detail table: NAME  [ SubDir ] / size  YY-MM-DD HH:MM  ATTR
@@ -309,7 +337,7 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
           const nameBudget = Math.max(5, colW - meta.length - 2);
           const fitted = fitMiddle(entry.name, nameBudget, { preserveExt: entry.kind === 'file' }).text;
           buffer.drawText(colX, y, mark, cellStyle, 1);
-          buffer.drawText(colX + 1, y, prefix, cellStyle, 1);
+          buffer.drawText(colX + 1, y, prefix, prefixStyle, 1);
           buffer.drawText(colX + 2, y, fitted, nameStyle, Math.max(0, colW - 2));
           if (colW > meta.length + 6) {
             buffer.drawText(colX + colW - meta.length, y, meta, cellStyle, meta.length);
@@ -323,7 +351,7 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
         } else {
           const fitted = fitMiddle(entry.name, Math.max(2, colW - 2), { preserveExt: entry.kind === 'file' }).text;
           buffer.drawText(colX, y, mark, cellStyle, 1);
-          buffer.drawText(colX + 1, y, prefix, cellStyle, 1);
+          buffer.drawText(colX + 1, y, prefix, prefixStyle, 1);
           buffer.drawText(colX + 2, y, fitted, nameStyle, Math.max(0, colW - 2));
         }
       }
@@ -348,7 +376,6 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
   // === OPTIONAL MULTILINE COMMAND LINE BAR ===
   let cursorPos = null;
   if (showCmd && cmdBarHeight > 0) {
-    const prompt = scheme === 'sftp' ? 'sftp$ ' : '$ ';
     cursorPos = model.cmdline.render(buffer, theme, { y: nextY, height: cmdBarHeight, prompt, noColor });
     nextY += cmdBarHeight;
   }
@@ -392,7 +419,8 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
       }
 
       const sortCode = { name: 'N', ext: 'E', size: 'S', time: 'T', order: 'O' }[model.sort?.mode || 'name'] || 'N';
-      const rightFlags = ` ${sortCode}${model.sort?.descending ? '↓' : '↑'}${model.columnMode ? ` ${model.columnMode}단` : ' auto'} `;
+      const colFlag = typeof model.columnMode === 'number' && model.columnMode > 0 ? ` ${model.columnMode}단` : ' auto';
+      const rightFlags = ` ${sortCode}${model.sort?.descending ? '↓' : '↑'}${colFlag} `;
       const imeLabel = model.imeMode === 'ko' ? ' [한] ' : model.imeMode === 'en' ? ' [영] ' : '';
       const imeW = imeLabel ? stringWidth(imeLabel) : 0;
       const rightFlagsW = stringWidth(rightFlags);
@@ -415,7 +443,7 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
   buffer.fillRect(0, infoY, width, 1, infoStyle);
 
   const cur = entries[cursor];
-  const quickRight = (!layout.compact && width >= 78) ? ' │ F10=MCD │ F11=북마크 │ Shift+O=셋업 ' : '';
+  const quickRight = (!layout.compact && width >= 78) ? ' │ F10=MCD │ F11=북마크 │ Any+O=셋업 ' : '';
   const quickRightW = quickRight ? stringWidth(quickRight) : 0;
   const infoBudget = Math.max(8, width - quickRightW);
 
@@ -437,10 +465,10 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
 
   if (quickRight) {
     let qx = width - quickRightW;
-    const parts = quickRight.split(/(F10=MCD|F11=북마크|Shift\+O=셋업)/);
+    const parts = quickRight.split(/(F10=MCD|F11=북마크|Any\+O=셋업)/);
     for (const part of parts) {
       if (!part) continue;
-      const isKey = part === 'F10=MCD' || part === 'F11=북마크' || part === 'Shift+O=셋업';
+      const isKey = part === 'F10=MCD' || part === 'F11=북마크' || part === 'Any+O=셋업';
       qx += buffer.drawText(qx, infoY, part, isKey ? infoHi : infoStyle, width - qx);
     }
   }

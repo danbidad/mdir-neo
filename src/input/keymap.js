@@ -19,13 +19,14 @@ export const LETTER_ACTIONS = Object.freeze({
   x: 'clipboard-cut',
   v: 'clipboard-paste',
   m: 'move',
-  d: 'delete',
+  d: 'drive-menu',
   r: 'rename',
   k: 'mkdir',
   p: 'view',
   e: 'edit',
   a: 'archive-menu',
   i: 'attributes',
+  l: 'link-menu',
   // Navigation
   t: 'mcd',
   g: 'dir-picker',
@@ -38,7 +39,6 @@ export const LETTER_ACTIONS = Object.freeze({
   w: 'columns-cycle',
   z: 'toggle-hidden',
   u: 'toggle-all',
-  l: 'next-match',
   j: 'job-menu',
   y: 'my-menu',
   o: 'setup',
@@ -113,36 +113,38 @@ export function isJumpSearchChar(ev, { searchActive = false } = {}) {
   return searchActive ? /^[a-z0-9._-]$/.test(ev.key) : /^[a-z0-9]$/.test(ev.key);
 }
 
+function resolveSymbolKey(ev) {
+  if (!ev) return '';
+  if (ev.shift && typeof ev.text === 'string' && ev.text.length === 1 && !/^[A-Za-z0-9\s]$/.test(ev.text)) {
+    return ev.text;
+  }
+  return ev.key;
+}
+
 /**
  * Resolve a key event in the main file list screen.
  * Returns `{ type, ... }` or `null`.
  */
 export function resolveFileListKey(ev, { searchActive = false } = {}) {
   if (!ev) return null;
+  const symbolKey = resolveSymbolKey(ev);
 
   // 1. Jump search active mode
   if (searchActive) {
     if (ev.key === 'escape') return { type: 'cancel-search' };
-    if (ev.key === 'backspace' && !ev.ctrl) return { type: 'search-backspace' };
+    if (ev.key === 'backspace' && !ev.ctrl && !ev.alt && !ev.shift) return { type: 'search-backspace' };
     if (ev.key === 'f9') return { type: FKEY_ACTIONS.f9 };
     if (isJumpSearchChar(ev, { searchActive: true })) {
       return { type: 'jump-search', text: ev.key };
     }
-    if (ev.key === '[') return { type: 'prev-match' };
-    if (ev.key === ']') return { type: 'next-match' };
-    const cmdLetter = resolveCommandLetter(ev);
-    if (cmdLetter === 'l') return { type: 'next-match' };
+    if (symbolKey === '[' || symbolKey === '{') return { type: 'prev-match' };
+    if (symbolKey === ']' || symbolKey === '}') return { type: 'next-match' };
     // Any other navigation/enter/command key cancels search and executes immediately.
     const next = resolveFileListKey(ev, { searchActive: false });
     return next ? { ...next, clearSearch: true } : null;
   }
 
-  // 2. Non-search Ctrl+L forces full screen redraw (Spec 7 D5)
-  if (ev.key === 'l' && ev.ctrl && !ev.alt && !ev.shift) {
-    return { type: 'force-redraw' };
-  }
-
-  // 3. Plain lowercase a-z, 0-9, or CJK character starts instant jump search
+  // 2. Plain lowercase a-z, 0-9, or CJK character starts instant jump search
   if (isJumpSearchChar(ev, { searchActive: false })) {
     return { type: 'jump-search', text: ev.key };
   }
@@ -152,10 +154,21 @@ export function resolveFileListKey(ev, { searchActive = false } = {}) {
     return { type: FKEY_ACTIONS[ev.key] };
   }
 
-  // 5. Navigation keys (Alt+Left / Alt+Right browse directory history)
-  if (ev.alt && !ev.ctrl && !ev.shift) {
+  // 4. Navigation keys (Any+Left / Any+Right browse directory history;
+  //    Any+Up / Any+Down behave like Any+PageUp / Any+PageDown;
+  //    Any+Up / Any+Down behave like Any+PageUp / Any+PageDown;
+  //    Any+PageUp / Any+PageDown / Any+Home / Any+End jump to current screen edge first, then original move)
+  if (ev.shift || ev.alt || ev.ctrl) {
+    if (ev.key === 'up') return { type: 'screen-page-up' };
+    if (ev.key === 'down') return { type: 'screen-page-down' };
+    if (ev.key === 'up') return { type: 'screen-page-up' };
+    if (ev.key === 'down') return { type: 'screen-page-down' };
     if (ev.key === 'left') return { type: 'history-back' };
     if (ev.key === 'right') return { type: 'history-forward' };
+    if (ev.key === 'pageup') return { type: 'screen-page-up' };
+    if (ev.key === 'pagedown') return { type: 'screen-page-down' };
+    if (ev.key === 'home') return { type: 'screen-home' };
+    if (ev.key === 'end') return { type: 'screen-end' };
   }
   if (Object.hasOwn(NAV_KEYS, ev.key)) {
     return { type: NAV_KEYS[ev.key] };
@@ -179,24 +192,28 @@ export function resolveFileListKey(ev, { searchActive = false } = {}) {
     return { type: LETTER_ACTIONS[letter] };
   }
 
-  // 9. Symbol & special keys
-  switch (ev.key) {
+  // 9. Symbol & special keys (Ctrl/Alt/Shift-agnostic for symbols)
+  switch (symbolKey) {
     case 'space': return { type: 'toggle-selection' };
     case '*': return { type: 'invert-selection' };
     case '+': return { type: 'select-pattern' };
     case '-': return { type: 'deselect-pattern' };
     case '/': return { type: 'find' };
-    case '[': return { type: 'prev-match' };
-    case ']': return { type: 'next-match' };
+    case '[':
+    case '{':
+      return { type: 'prev-match' };
+    case ']':
+    case '}':
+      return { type: 'next-match' };
     case '<': return { type: 'history-back' };
     case '>': return { type: 'history-forward' };
     case '=': return { type: 'invert-selection' };
     case ',': return { type: 'insert-filename' };
     case 'tab': return { type: 'toggle-cmdline' };
     case 'backspace':
-      if (ev.ctrl) return { type: 'history-back' };
+      if (ev.shift || ev.alt || ev.ctrl) return { type: 'history-back' };
       return { type: 'parent' };
-    case '.': return { type: 'parent' };
+    case '.': return { type: 'start-dir' };
     case '\\': return { type: 'root' };
     case '?': return { type: 'help' };
     case 'insert':
@@ -204,7 +221,7 @@ export function resolveFileListKey(ev, { searchActive = false } = {}) {
       if (ev.shift) return { type: 'clipboard-paste' };
       return { type: 'toggle-selection' };
     case 'delete':
-      if (ev.shift) return { type: 'clipboard-cut' };
+      if (ev.shift || ev.alt || ev.ctrl) return { type: 'clipboard-cut' };
       return { type: 'delete' };
     case 'escape': return { type: 'escape' };
     default: return null;

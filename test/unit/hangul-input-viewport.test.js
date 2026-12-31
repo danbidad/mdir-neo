@@ -250,22 +250,31 @@ test('layoutLineViewport keeps text width and cursor within the cell budget acro
 // CommandLineController.render 통합 (Tab 진입 명령어 모드)
 // ---------------------------------------------------------------------------
 
-test('CommandLineController.render places the hardware cursor by cells for long Hangul input', () => {
-  // 계약: render는 promptW + vp.cursorX를 커서 x로 반환한다 (cmdline-controller.js:204-210).
-  // 버그 시나리오 회귀 방지: 폭 10에서 한글 6자를 입력하면 코드유닛 기준 커서(2+6=8)가
-  // 우연히 맞아 보이지만 실제로는 스크롤 없이 잘려야 할 화면을 그린다. 셀 기준이면
-  // startCell 6부터 '글한글'이 보이고 커서는 prompt(2) + 6 = 셀 8에 찍힌다.
+test('CommandLineController wraps by cell width and expands up to three rows', () => {
   const cmd = new CommandLineController();
-  cmd.prefill('한글한글한글'); // 커서 끝
-  const buf = new ScreenBuffer(10, 2);
-  const pos = cmd.render(buf, theme, { y: 0, height: 1, prompt: '$ ' });
-  assert.deepEqual(pos, { visible: true, x: 8, y: 0 });
-  // 프롬프트 뒤 셀 2부터 '글한글'이 깨진 셀 없이 배치된다 (전각 문자 + 너비 0인 뒤집힘 셀).
-  assert.equal(buf.getCell(2, 0).char, '글');
-  assert.equal(buf.getCell(2, 0).width, 2);
-  assert.equal(buf.getCell(3, 0).width, 0);
-  assert.equal(buf.getCell(4, 0).char, '한');
-  assert.equal(buf.getCell(6, 0).char, '글');
+  for (const [text, expected] of [['abc', 1], ['abcd', 2], ['abcdefgh', 3], ['abcdefghijklmnop', 3]]) {
+    cmd.prefill(text);
+    assert.equal(cmd.visibleHeight(3, { width: 6 }), expected);
+  }
+  cmd.prefill('abcd');
+  const buf = new ScreenBuffer(6, 3);
+  assert.deepEqual(cmd.render(buf, theme, { y: 0, height: 2 }), { visible: true, x: 2, y: 1 });
+  assert.equal(buf.getCell(2, 0).char, 'a');
+  assert.equal(buf.getCell(0, 1).char, ' ');
+});
+
+test('CommandLineController scrolls visual rows with the cursor and clamps after shrinking', () => {
+  const cmd = new CommandLineController();
+  cmd.prefill('abcdefghijklmnopq');
+  const buf = new ScreenBuffer(6, 3);
+  assert.deepEqual(cmd.render(buf, theme, { y: 0, height: 3 }), { visible: true, x: 3, y: 2 });
+  assert.equal(buf.getCell(2, 0).char, 'i');
+  cmd.editor.setCursor(0, 0);
+  const top = new ScreenBuffer(6, 3);
+  assert.deepEqual(cmd.render(top, theme, { y: 0, height: 3 }), { visible: true, x: 2, y: 0 });
+  assert.equal(top.getCell(2, 0).char, 'a');
+  cmd.prefill('x');
+  assert.deepEqual(cmd.render(new ScreenBuffer(6, 3), theme, { y: 0, height: 3 }), { visible: true, x: 3, y: 0 });
 });
 
 test('CommandLineController.render maps a mid-text Hangul cursor to its cell position', () => {
@@ -295,36 +304,20 @@ test('CommandLineController.render highlights only the selected Hangul syllables
   assert.equal(buf.getCell(3, 0).bg, theme.cmdBg); // 'b'
 });
 
-test('CommandLineController.render keeps the full-line selection highlight aligned after auto-scroll', () => {
-  // 계약: 긴 한글 줄을 전부 선택해 자동 스크롤돼도 강조가 보이는 셀과 정확히 겹친다
-  // (cmdline-controller.js:193-202). 선택 x를 코드유닛으로 계산하면 스크롤 후 6칸씩 밀린다.
+test('CommandLineController wraps whole Hangul graphemes and preserves selection across rows', () => {
   const cmd = new CommandLineController();
-  cmd.prefill('가나다라마바');
-  cmd.editor.setCursor(0, 0);
-  cmd.editor.setCursor(0, 6, { select: true });
-  const buf = new ScreenBuffer(10, 2);
-  const pos = cmd.render(buf, theme, { y: 0, height: 1, prompt: '$ ' });
-  assert.deepEqual(pos, { visible: true, x: 8, y: 0 });
-  assert.equal(buf.getCell(2, 0).char, '라');
-  assert.equal(buf.getCell(4, 0).char, '마');
-  assert.equal(buf.getCell(6, 0).char, '바');
-  for (let x = 2; x <= 7; x++) assert.equal(buf.getCell(x, 0).bg, theme.modalSelectionBg, `cell ${x}`);
-});
-
-test('CommandLineController.render pads the split wide grapheme without corrupting the buffer', () => {
-  // 계약: 자동 스크롤 시작점이 전각 문자 중간이면 패딩 공백 1칸이 먼저 찍힌다
-  // (layout.js:64-66 → cmdline-controller.js:199). 패딩 셀이 너비 1이어야
-  // ScreenBuffer가 '글'의 왼쪽 절반을 지우지 않고 온전히 남긴다.
-  const cmd = new CommandLineController();
-  cmd.prefill('a한글한글');
-  const buf = new ScreenBuffer(7, 2);
-  const pos = cmd.render(buf, theme, { y: 0, height: 1, prompt: '$ ' });
-  assert.deepEqual(pos, { visible: true, x: 5, y: 0 }); // prompt 2 + cursorX 3
-  assert.equal(buf.getCell(2, 0).char, ' '); // 패딩 셀
-  assert.equal(buf.getCell(2, 0).width, 1);
-  assert.equal(buf.getCell(3, 0).char, '글');
-  assert.equal(buf.getCell(3, 0).width, 2);
-  assert.equal(buf.getCell(4, 0).width, 0); // '글'의 뒤집힘 셀 — 깨짐 없음
+  cmd.prefill('ab\uac00\ub098\ub2e4');
+  cmd.editor.setCursor(0, 2);
+  cmd.editor.setCursor(0, 5, { select: true });
+  const buf = new ScreenBuffer(7, 3);
+  assert.deepEqual(cmd.render(buf, theme, { y: 0, height: 2 }), { visible: true, x: 6, y: 1 });
+  assert.equal(buf.getCell(4, 0).char, '\uac00');
+  assert.equal(buf.getCell(6, 0).char, ' ');
+  assert.equal(buf.getCell(2, 1).char, '\ub098');
+  assert.equal(buf.getCell(3, 1).width, 0);
+  for (const [x, y] of [[4, 0], [5, 0], [2, 1], [3, 1], [4, 1], [5, 1]]) {
+    assert.equal(buf.getCell(x, y).bg, theme.modalSelectionBg);
+  }
 });
 
 test('CommandLineController.render accounts for a wide (Hangul) prompt width', () => {
@@ -370,6 +363,85 @@ test('CommandLineController.render returns no cursor when blurred and clamps it 
   const pos = narrow.render(buf2, theme, { y: 0, height: 1, prompt: '$ ' });
   assert.deepEqual(pos, { visible: true, x: 2, y: 0 });
   assert.equal(buf2.getCell(2, 0).char, ' ');
+});
+
+test('CommandLineController.render dims the prompt and text while blurred, then restores focused colors', () => {
+  const cmd = new CommandLineController();
+  cmd.prefill('abc');
+
+  const focusedBuffer = new ScreenBuffer(20, 1);
+  assert.deepEqual(cmd.render(focusedBuffer, theme, { y: 0, height: 1 }), { visible: true, x: 5, y: 0 });
+  assert.equal(focusedBuffer.getCell(0, 0).fg, theme.cmdPromptFg);
+  assert.equal(focusedBuffer.getCell(0, 0).bold, true);
+  assert.equal(focusedBuffer.getCell(2, 0).fg, theme.cmdFg);
+
+  cmd.blur();
+  const blurredBuffer = new ScreenBuffer(20, 1);
+  assert.equal(cmd.render(blurredBuffer, theme, { y: 0, height: 1 }), null);
+  assert.equal(blurredBuffer.getCell(0, 0).fg, theme.cmdInactivePromptFg);
+  assert.equal(blurredBuffer.getCell(0, 0).bold, false);
+  assert.equal(blurredBuffer.getCell(1, 0).fg, theme.cmdInactivePromptFg);
+  assert.equal(blurredBuffer.getCell(2, 0).fg, theme.cmdInactiveFg);
+
+  cmd.focus();
+  const refocusedBuffer = new ScreenBuffer(20, 1);
+  assert.deepEqual(cmd.render(refocusedBuffer, theme, { y: 0, height: 1 }), { visible: true, x: 5, y: 0 });
+  assert.equal(refocusedBuffer.getCell(0, 0).fg, theme.cmdPromptFg);
+  assert.equal(refocusedBuffer.getCell(0, 0).bold, true);
+  assert.equal(refocusedBuffer.getCell(2, 0).fg, theme.cmdFg);
+});
+
+test('CommandLineController.render inverts the blurred cursor block on a blank cell, text, and wide Hangul', () => {
+  const cases = [
+    { value: 'abc', offset: null, cursorX: 5, expectedChar: ' ', width: 1 },
+    { value: 'abcd', offset: 1, cursorX: 3, expectedChar: 'b', width: 1 },
+    { value: '한글', offset: 1, cursorX: 4, expectedChar: '글', width: 2 },
+  ];
+
+  for (const { value, offset, cursorX, expectedChar, width } of cases) {
+    const cmd = new CommandLineController();
+    cmd.prefill(value, offset);
+    cmd.blur();
+    const buf = new ScreenBuffer(20, 1);
+    assert.equal(cmd.render(buf, theme, { y: 0, height: 1 }), null);
+    assert.equal(buf.getCell(cursorX, 0).char, expectedChar);
+    assert.equal(buf.getCell(cursorX, 0).width, width);
+    assert.equal(buf.getCell(cursorX, 0).inverse, true);
+    if (width === 2) assert.equal(buf.getCell(cursorX + 1, 0).inverse, true);
+
+    const textStart = 2;
+    for (let x = textStart; x < cursorX; x++) {
+      assert.equal(buf.getCell(x, 0).inverse, false, `preceding cell ${x} for ${value}`);
+    }
+    for (let x = cursorX + width; x < textStart + (value === '한글' ? 4 : value.length); x++) {
+      assert.equal(buf.getCell(x, 0).inverse, false, `following cell ${x} for ${value}`);
+    }
+  }
+});
+
+test('CommandLineController.render hides selection while blurred and restores it on focus', () => {
+  const cmd = new CommandLineController();
+  cmd.prefill('abcd');
+  cmd.editor.setCursor(0, 1);
+  cmd.editor.setCursor(0, 3, { select: true });
+
+  const focusedBuffer = new ScreenBuffer(20, 1);
+  cmd.render(focusedBuffer, theme, { y: 0, height: 1 });
+  assert.equal(focusedBuffer.getCell(3, 0).bg, theme.modalSelectionBg);
+  assert.equal(focusedBuffer.getCell(4, 0).bg, theme.modalSelectionBg);
+
+  cmd.blur();
+  const blurredBuffer = new ScreenBuffer(20, 1);
+  assert.equal(cmd.render(blurredBuffer, theme, { y: 0, height: 1 }), null);
+  assert.equal(blurredBuffer.getCell(3, 0).bg, theme.cmdBg);
+  assert.equal(blurredBuffer.getCell(3, 0).fg, theme.cmdInactiveFg);
+  assert.equal(blurredBuffer.getCell(5, 0).inverse, true);
+
+  cmd.focus();
+  const refocusedBuffer = new ScreenBuffer(20, 1);
+  cmd.render(refocusedBuffer, theme, { y: 0, height: 1 });
+  assert.equal(refocusedBuffer.getCell(3, 0).bg, theme.modalSelectionBg);
+  assert.equal(refocusedBuffer.getCell(4, 0).bg, theme.modalSelectionBg);
 });
 
 // ---------------------------------------------------------------------------

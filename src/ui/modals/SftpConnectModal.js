@@ -121,7 +121,7 @@ export function renderSftpConnectModal(buffer, ctrl, theme, { ascii = false, noC
   const selStyle = { fg: theme.modalSelectionFg, bg: theme.modalSelectionBg, bold: true, inverse: Boolean(noColor) };
 
   buffer.drawBox({ x: bx, y: by, width: boxW, height: boxH }, {
-    fillStyle, borderStyle, boxType: 'double', title: 'SFTP 원격 연결 (Shift+N)', titleStyle, ascii, shadow: true,
+    fillStyle, borderStyle, boxType: 'double', title: 'SFTP 원격 연결 (Any+N)', titleStyle, ascii, shadow: true,
   });
 
   // Slot selector row

@@ -192,7 +192,7 @@ export function renderOutputModal(buffer, modal, theme, { ascii = false, noColor
   const bx = 2;
   const by = 1;
 
-  const statusTag = modal.running ? '실행 중... (Shift/Ctrl+C·Esc 중단)' : `완료 (종료코드 ${modal.exitCode ?? 0})`;
+  const statusTag = modal.running ? '실행 중... (Any+C·Esc 중단)' : `완료 (종료코드 ${modal.exitCode ?? 0})`;
   buffer.drawBox({ x: bx, y: by, width: boxW, height: boxH }, {
     fillStyle: { fg: theme.viewerFg, bg: theme.viewerBg },
     borderStyle: s.border,
@@ -217,7 +217,7 @@ export function renderOutputModal(buffer, modal, theme, { ascii = false, noColor
 
   buffer.drawBoxDivider(bx, by + boxH - 3, boxW, s.border, { boxType: 'double', ascii });
   const hint = modal.running
-    ? '↑↓/PgUp/PgDn 스크롤  Shift/Ctrl+C·Esc 실행 중단'
+    ? '↑↓/PgUp/PgDn 스크롤  Any+C·Esc 실행 중단'
     : '↑↓/PgUp/PgDn/Home/End 스크롤  Esc/Q 닫기';
   buffer.drawText(bx + 2, by + boxH - 2, fitText(hint, boxW - 4).text, s.accent, boxW - 4);
   return null;

@@ -8,6 +8,7 @@ import { buildCurtainFrame, playOpenCurtain, playCloseCurtain, shouldAnimate } f
 import { entryPrefixSymbol, renderMainScreen } from '../../src/ui/views/MainScreenView.js';
 import { renderMcdView } from '../../src/ui/views/McdSpatialView.js';
 import { renderConfirmModal } from '../../src/ui/modals/CommonModals.js';
+import { CommandLineController } from '../../src/core/cmdline-controller.js';
 
 test('mdir and nc themes strictly use standard ANSI 16 colors and preserve cursor+selection overlap', () => {
   for (const name of ['mdir', 'nc']) {
@@ -22,6 +23,48 @@ test('mdir and nc themes strictly use standard ANSI 16 colors and preserve curso
       const fg = theme[depthKey];
       assert.notEqual(fg, theme.mcdBg, `${name}.${depthKey} must not match mcdBg`);
       assert.notEqual(`${fg}Bright`, theme.mcdBg, `${name}.${depthKey} bold-bright must not match mcdBg`);
+    }
+  }
+});
+
+test('MainScreenView dims the file-list cursor while the command line is focused', () => {
+  for (const themeName of ['mdir', 'nc']) {
+    const theme = resolveTheme(themeName);
+    for (const focused of [false, true]) {
+      for (const selected of [false, true]) {
+        const buf = new ScreenBuffer(80, 24);
+        const cmdline = new CommandLineController();
+        if (focused) cmdline.focus();
+        renderMainScreen(buf, {
+          location: { scheme: 'local', rootId: '/', path: '/tmp' },
+          displayPath: '/tmp',
+          visibleEntries: [{ kind: 'directory', name: 'focus-dir', path: '/tmp/focus-dir' }],
+          cursor: 0,
+          selection: selected ? new Set(['/tmp/focus-dir']) : new Set(),
+          columnMode: 1,
+          cmdline,
+        }, theme);
+
+        const row = buf.toPlainLines().findIndex(line => line.includes('focus-dir'));
+        assert.ok(row >= 0, `${themeName} focus-dir should be visible`);
+        const cursorCell = buf.getCell(0, row);
+        const prefixCell = buf.getCell(1, row);
+        const expectedFg = focused
+          ? (selected ? theme.cursorInactiveSelectedFg : theme.cursorInactiveFg)
+          : (selected ? theme.cursorSelectedFg : theme.cursorFg);
+        const expectedBg = focused
+          ? (selected ? theme.cursorInactiveSelectedBg : theme.cursorInactiveBg)
+          : (selected ? theme.cursorSelectedBg : theme.cursorBg);
+
+        assert.equal(cursorCell.fg, expectedFg, `${themeName} focused=${focused} selected=${selected} cursor fg`);
+        assert.equal(cursorCell.bg, expectedBg, `${themeName} focused=${focused} selected=${selected} cursor bg`);
+        assert.equal(prefixCell.char, '/');
+        assert.equal(prefixCell.bg, expectedBg);
+        if (focused && !selected) {
+          assert.equal(prefixCell.fg, theme.cursorInactiveFg);
+          assert.notEqual(prefixCell.fg, prefixCell.bg, 'inactive cursor prefix must remain visible');
+        }
+      }
     }
   }
 });
@@ -136,15 +179,15 @@ test('mdir theme matches reference screenshots and disables inverse double-flip 
   assert.equal(mainBuf.getCell(0, 0).char, 'F');
   assert.equal(mainBuf.getCell(6, 1).bg, 'white');
   assert.equal(mainBuf.getCell(6, 1).fg, 'black');
-  const dirCell = mainBuf.getCell(1, 3);
+  const dirCell = mainBuf.getCell(2, 3);
   assert.equal(dirCell.fg, 'redBright');
   assert.equal(dirCell.bold, false);
   const cursorCell = mainBuf.getCell(2, 4);
-  assert.equal(cursorCell.bg, 'redBright');
+  assert.equal(cursorCell.bg, theme.document); // TEST.TXT cursor bar follows document (cyan) color
   assert.equal(cursorCell.fg, 'black');
   assert.equal(cursorCell.bold, false);
   assert.equal(cursorCell.inverse, false);
-  const dotJsonCell = mainBuf.getCell(1, 5);
+  const dotJsonCell = mainBuf.getCell(2, 5);
   assert.equal(dotJsonCell.fg, 'white');
   assert.equal(dotJsonCell.bg, 'black');
   const driveCell = mainBuf.getCell(1, 6);
@@ -172,8 +215,9 @@ test('mdir theme matches reference screenshots and disables inverse double-flip 
     ],
     cursor: 1,
   }, theme, { noColor: false });
-  assert.equal(mcdBuf.getCell(1, 0).bg, 'whiteBright');
-  assert.equal(mcdBuf.getCell(1, 0).fg, 'red');
+  assert.equal(mcdBuf.getCell(28, 0).bg, 'whiteBright');
+  assert.equal(mcdBuf.getCell(28, 0).fg, 'red');
+  assert.equal(mcdBuf.getCell(28, 0).char, 'M');
   assert.equal(mcdBuf.getCell(40, 10).bg, 'blueBright');
   assert.equal(mcdBuf.getCell(6, 1).bg, 'whiteBright');
   assert.equal(mcdBuf.getCell(6, 1).fg, 'black');
@@ -316,10 +360,159 @@ test('MainScreenView renders mc-style prefix symbols for directories, symlinks, 
 
   const lines = buf.toPlainLines();
   assert.ok(lines[3].startsWith(' /work'));
-  assert.ok(lines[4].startsWith('►*tool.py'));
+  assert.ok(lines[4].startsWith('✓*tool.py'));
   assert.ok(lines[5].startsWith(' &linked.txt'));
   assert.ok(lines[6].startsWith(' @sym'));
   assert.ok(lines[7].startsWith(' ~symdir'));
   assert.ok(lines[8].startsWith(' !dead'));
   assert.ok(lines[9].startsWith('  note.txt'));
+
+  // Unselected prefix symbols render in dark gray; selected rows include prefix in yellow + underline
+  assert.equal(buf.getCell(1, 3).fg, 'blackBright');
+  assert.equal(buf.getCell(2, 3).fg, theme.cursorFg);
+  assert.equal(buf.getCell(0, 4).char, '✓');
+  assert.equal(buf.getCell(0, 4).underline, false);
+  assert.equal(buf.getCell(1, 4).fg, theme.selection);
+  assert.equal(buf.getCell(1, 4).underline, true);
+  assert.equal(buf.getCell(2, 4).fg, theme.selection);
+  assert.equal(buf.getCell(2, 4).underline, true);
+  assert.equal(buf.getCell(79, 4).underline, false); // right-side file metadata has no underline
+  assert.equal(buf.getCell(1, 5).fg, 'blackBright');
+  assert.equal(buf.getCell(2, 5).fg, theme.document);
+  assert.equal(buf.getCell(1, 6).fg, 'blackBright');
+  assert.equal(buf.getCell(2, 6).fg, theme.symlink);
+});
+
+test('mdir theme active cursor bar adopts each entry color while nc keeps fixed cursorBg', () => {
+  const entries = [
+    { kind: 'directory', name: 'dir', path: '/tmp/dir' },
+    { kind: 'file', name: 'app.exe', path: '/tmp/app.exe', isExecutable: true },
+    { kind: 'file', name: 'index.js', path: '/tmp/index.js' },
+    { kind: 'file', name: 'readme.txt', path: '/tmp/readme.txt' },
+    { kind: 'file', name: 'run.bat', path: '/tmp/run.bat' },
+    { kind: 'file', name: 'plain.bin', path: '/tmp/plain.bin' },
+  ];
+  const mdir = resolveTheme('mdir');
+  const expectedMdirBgs = [
+    mdir.directory,
+    mdir.executable,
+    mdir.source,
+    mdir.document,
+    mdir.execBat,
+    mdir.text,
+  ];
+  for (let i = 0; i < entries.length; i++) {
+    const buf = new ScreenBuffer(80, 20);
+    renderMainScreen(buf, {
+      location: { scheme: 'local', rootId: '/', path: '/tmp' },
+      displayPath: '/tmp',
+      visibleEntries: entries,
+      cursor: i,
+      selection: new Set(),
+      columnMode: 1,
+    }, mdir);
+    const cell = buf.getCell(2, 3 + i);
+    assert.equal(cell.bg, expectedMdirBgs[i], `mdir cursor bg for ${entries[i].name}`);
+    assert.equal(cell.fg, mdir.cursorFg, `mdir cursor fg for ${entries[i].name}`);
+  }
+
+  // Selected .bat file (yellowBright) must not render invisible yellowBright-on-yellowBright
+  const batBuf = new ScreenBuffer(80, 20);
+  renderMainScreen(batBuf, {
+    location: { scheme: 'local', rootId: '/', path: '/tmp' },
+    displayPath: '/tmp',
+    visibleEntries: entries,
+    cursor: 4,
+    selection: new Set(['/tmp/run.bat']),
+    columnMode: 1,
+  }, mdir);
+  assert.equal(batBuf.getCell(2, 7).bg, mdir.execBat);
+  assert.equal(batBuf.getCell(2, 7).fg, mdir.cursorFg);
+
+  // Hidden (blackBright) entry uses bright white bar with dim fg while focused, and dims cleanly on blur
+  const hiddenEntry = [{ kind: 'file', name: 'hidden.sys', path: '/tmp/hidden.sys', isHidden: true }];
+  const hidFocusedBuf = new ScreenBuffer(80, 20);
+  renderMainScreen(hidFocusedBuf, {
+    location: { scheme: 'local', rootId: '/', path: '/tmp' },
+    displayPath: '/tmp',
+    visibleEntries: hiddenEntry,
+    cursor: 0,
+    selection: new Set(),
+    columnMode: 1,
+  }, mdir);
+  assert.equal(hidFocusedBuf.getCell(2, 3).bg, mdir.text);
+  assert.equal(hidFocusedBuf.getCell(2, 3).fg, mdir.hidden);
+
+  const hidBlurredBuf = new ScreenBuffer(80, 20);
+  const focusedCmd = new CommandLineController();
+  focusedCmd.focus();
+  renderMainScreen(hidBlurredBuf, {
+    location: { scheme: 'local', rootId: '/', path: '/tmp' },
+    displayPath: '/tmp',
+    visibleEntries: hiddenEntry,
+    cursor: 0,
+    selection: new Set(),
+    columnMode: 1,
+    cmdline: focusedCmd,
+  }, mdir);
+  assert.equal(hidBlurredBuf.getCell(2, 3).bg, mdir.cursorInactiveBg);
+  assert.equal(hidBlurredBuf.getCell(2, 3).fg, mdir.cursorInactiveFg);
+
+  // NC theme keeps fixed cursorBg regardless of entry type
+  const nc = resolveTheme('nc');
+  const ncBuf = new ScreenBuffer(80, 20);
+  renderMainScreen(ncBuf, {
+    location: { scheme: 'local', rootId: '/', path: '/tmp' },
+    displayPath: '/tmp',
+    visibleEntries: entries,
+    cursor: 1,
+    selection: new Set(),
+    columnMode: 1,
+  }, nc);
+  assert.equal(ncBuf.getCell(2, 4).bg, nc.cursorBg);
+  assert.equal(ncBuf.getCell(2, 4).fg, nc.cursorFg);
+});
+
+test('MainScreenView keeps auto column count unchanged when Tab opens or expands the command line', () => {
+  const theme = resolveTheme('mdir');
+  const width = 80;
+  const height = 24;
+  // Without cmdline, gridHeight is 18 (rows 3..20): 18 entries fit in exactly 1 column.
+  const entries = Array.from({ length: 18 }, (_, i) => ({
+    kind: 'file',
+    name: `file-${String(i).padStart(2, '0')}.txt`,
+    path: `/tmp/file-${i}.txt`,
+    size: 100,
+  }));
+
+  const countVerticalDividers = buf => {
+    const line = buf.toPlainLines()[3];
+    return [...line].filter(ch => ch === '│').length;
+  };
+
+  const baseBuf = new ScreenBuffer(width, height);
+  renderMainScreen(baseBuf, {
+    location: { scheme: 'local', rootId: '/', path: '/tmp' },
+    displayPath: '/tmp',
+    visibleEntries: entries,
+    cursor: 0,
+    selection: new Set(),
+    columnMode: 'auto',
+  }, theme);
+  assert.equal(countVerticalDividers(baseBuf), 0, 'baseline 18 entries should render in 1 column');
+
+  const cmd = new CommandLineController();
+  cmd.focus();
+  cmd.prefill('a'.repeat(200)); // wraps to 3 lines
+  const cmdBuf = new ScreenBuffer(width, height);
+  renderMainScreen(cmdBuf, {
+    location: { scheme: 'local', rootId: '/', path: '/tmp' },
+    displayPath: '/tmp',
+    visibleEntries: entries,
+    cursor: 0,
+    selection: new Set(),
+    columnMode: 'auto',
+    cmdline: cmd,
+  }, theme);
+  assert.equal(countVerticalDividers(cmdBuf), 0, 'opening 3-line cmdline must keep 1 column instead of jumping to 2');
 });

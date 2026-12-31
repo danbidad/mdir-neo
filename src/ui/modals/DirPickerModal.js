@@ -329,7 +329,7 @@ export function renderDirPickerModal(buffer, picker, theme, { ascii = false, noC
   const hintY = centerY + 3;
   const hint = picker.inputMode
     ? 'Tab 자동완성  Ctrl+←→ 단어  Shift+←→ 선택  Esc 허브복귀  Enter 확정'
-    : '↑↓ 히스토리  Del 삭제  Shift+T/F10 MCD  Shift+B/F11 북마크  e 직접입력';
+    : '↑↓ 히스토리  Del 삭제  Any+T/F10 MCD  Any+B/F11 북마크  e 직접입력';
   buffer.drawText(boxX + 2, hintY, fitText(hint, boxW - 4).text, { fg: accentFg, bg: theme.modalBg }, boxW - 4);
 
   // 3. Lower Box: Operation History (newest at top of lower box, closest to center)

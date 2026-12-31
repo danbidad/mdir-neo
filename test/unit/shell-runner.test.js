@@ -3,6 +3,7 @@ import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import test from 'node:test';
 import {expandMacros} from '../../src/core/macros.js';
+import {TerminalInput} from '../../src/input/terminal-input.js';
 import {
   buildDefaultOpenCommand,
   detectShell,
@@ -177,6 +178,86 @@ test('inherits the terminal, restores the SIGINT handler, and waits for a key', 
   assert.equal(result.mode, 'inherit');
   assert.equal(result.output, '');
   assert.equal(stdin.listenerCount('data'), 0);
+});
+
+test('stops the native TTY read before restoring raw mode and handing input back', async t => {
+  const stdin = new PassThrough();
+  stdin.isTTY = true;
+  stdin.isRaw = false;
+  let nativeReading = false;
+  const modeChanges = [];
+  stdin.setRawMode = enabled => {
+    modeChanges.push([enabled, nativeReading]);
+    stdin.isRaw = enabled;
+  };
+  stdin.on('resume', () => { nativeReading = true; });
+  stdin.on('pause', () => {
+    // Node's process.stdin stops its native read on the next tick.
+    process.nextTick(() => {
+      if (!stdin.readableFlowing) nativeReading = false;
+    });
+  });
+  stdin.pause();
+
+  const child = new EventEmitter();
+  const run = runShellCommand({
+    command: 'editor', shell, capture: false, pauseAfter: true, stdin,
+    stdout: silent, spawnImpl: () => child,
+  });
+  const resumed = new Promise(resolve => stdin.once('resume', resolve));
+  child.emit('close', 0, null);
+  await resumed;
+  assert.equal(nativeReading, true);
+  stdin.write(' ');
+  assert.equal((await run).exitCode, 0);
+  assert.deepEqual(modeChanges, [[true, false], [false, false]]);
+  assert.equal(stdin.listenerCount('data'), 0);
+
+  const input = new TerminalInput({stdin, stdout: silent});
+  t.after(() => input.dispose());
+  const keys = [];
+  input.on('key', ({key}) => keys.push(key));
+  stdin.write('\x1b[B');
+  assert.deepEqual(keys, ['down']);
+});
+
+test('TerminalInput.suspend stops native TTY read before cooked mode and resumes cleanly when pauseAfter is false', async t => {
+  const stdin = new PassThrough();
+  stdin.isTTY = true;
+  stdin.isRaw = false;
+  let nativeReading = false;
+  const modeChanges = [];
+  stdin.setRawMode = enabled => {
+    modeChanges.push([enabled, nativeReading]);
+    stdin.isRaw = enabled;
+  };
+  stdin.on('resume', () => { nativeReading = true; });
+  stdin.on('pause', () => {
+    process.nextTick(() => {
+      if (!stdin.readableFlowing) nativeReading = false;
+    });
+  });
+
+  const input = new TerminalInput({stdin, stdout: silent});
+  t.after(() => input.dispose());
+  const keys = [];
+  input.on('key', ({key}) => keys.push(key));
+
+  await input.suspend();
+  // Raw mode must be turned off only after native TTY reading has stopped.
+  assert.deepEqual(modeChanges, [[true, false], [false, false]]);
+
+  const child = new EventEmitter();
+  const run = runShellCommand({
+    command: 'dir', shell, capture: false, pauseAfter: false, stdin,
+    stdout: silent, spawnImpl: () => child,
+  });
+  child.emit('close', 0, null);
+  assert.equal((await run).exitCode, 0);
+
+  input.resume();
+  stdin.write('\x1b[B');
+  assert.deepEqual(keys, ['down']);
 });
 
 test('returns shell spawn errors and restores the SIGINT handler', async () => {

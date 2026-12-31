@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { MdirApp } from '../../src/app.js';
 import { parseKeys } from '../../src/input/key-parser.js';
 import { CTRL_EXCLUDED, resolveFileListKey, resolveWorkspaceSlot } from '../../src/input/keymap.js';
 import { WorkspaceManager } from '../../src/core/workspaces.js';
@@ -25,6 +26,12 @@ test('Shift+A..Z unified with Alt/Ctrl while excluding 6 colliding terminal Ctrl
   assert.equal(resolveFileListKey(keyOf('\x1bk')).type, 'mkdir');
   assert.equal(resolveFileListKey(keyOf('\x0b')).type, 'mkdir');
 
+  // Shift+D / Alt+D / Ctrl+D map to drive-menu (not delete); F8/Delete remain delete
+  assert.equal(resolveFileListKey(keyOf('D')).type, 'drive-menu');
+  assert.equal(resolveFileListKey(keyOf('\x1bd')).type, 'drive-menu');
+  assert.equal(resolveFileListKey(keyOf('\x04')).type, 'drive-menu');
+  assert.equal(resolveFileListKey(keyOf('\x1b[19~')).type, 'delete'); // F8
+
   // Ctrl+Q / Ctrl+S / Ctrl+Z are allowed in unified letter mapping
   assert.equal(resolveFileListKey(keyOf('\x11')).type, 'quit'); // Ctrl+Q
   assert.equal(resolveFileListKey(keyOf('\x13')).type, 'sort-menu'); // Ctrl+S
@@ -38,7 +45,14 @@ test('Shift+A..Z unified with Alt/Ctrl while excluding 6 colliding terminal Ctrl
     assert.equal(CTRL_EXCLUDED.has(ch), false);
   }
   assert.equal(resolveFileListKey(keyOf('\x03')), null); // Ctrl+C
-  assert.equal(resolveFileListKey(keyOf('\x0c')).type, 'force-redraw'); // Ctrl+L in non-search
+});
+
+test('Any+L opens the link menu and clears active jump search', () => {
+  for (const raw of ['L', '\x1bl', '\x0c', '\x1b[108;4u', '\x1b[108;6u', '\x1b[108;7u', '\x1b[108;8u']) {
+    assert.deepEqual(resolveFileListKey(keyOf(raw)), { type: 'link-menu' });
+    assert.deepEqual(resolveFileListKey(keyOf(raw), { searchActive: true }), { type: 'link-menu', clearSearch: true });
+  }
+  assert.deepEqual(resolveFileListKey(keyOf('l')), { type: 'jump-search', text: 'l' });
 });
 
 test('F1..F12 modifier-agnostic aliases, selection shortcuts, and workspace keys', () => {
@@ -52,15 +66,38 @@ test('F1..F12 modifier-agnostic aliases, selection shortcuts, and workspace keys
   assert.deepEqual(resolveFileListKey(keyOf('\x1b[2~')), { type: 'toggle-selection' }); // Insert
   assert.deepEqual(resolveFileListKey(keyOf('\x1b[2;5~')), { type: 'clipboard-copy' }); // Ctrl+Insert
   assert.deepEqual(resolveFileListKey(keyOf('\x1b[2;2~')), { type: 'clipboard-paste' }); // Shift+Insert
-  assert.deepEqual(resolveFileListKey(keyOf('\x1b[3;2~')), { type: 'clipboard-cut' }); // Shift+Delete
-  assert.deepEqual(resolveFileListKey(keyOf('\x1b[3~')), { type: 'delete' }); // Delete
-  assert.deepEqual(resolveFileListKey(keyOf('\x1b[1;3D')), { type: 'history-back' }); // Alt+Left
-  assert.deepEqual(resolveFileListKey(keyOf('\x1b[1;3C')), { type: 'history-forward' }); // Alt+Right
+  for (const mod of [2, 3, 4, 5, 6, 7, 8]) {
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[3;${mod}~`)), { type: 'clipboard-cut' }); // Any+Delete
+  }
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[3~')), { type: 'delete' }); // Plain Delete
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[A')), { type: 'up' }); // Plain Up
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[B')), { type: 'down' }); // Plain Down
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[D')), { type: 'left' }); // Plain Left
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[C')), { type: 'right' }); // Plain Right
+  for (const mod of [2, 3, 4, 5, 6, 7, 8]) {
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}A`)), { type: 'screen-page-up' }); // Any+Up -> Any+PageUp
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}B`)), { type: 'screen-page-down' }); // Any+Down -> Any+PageDown
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}D`)), { type: 'history-back' }); // Any+Left
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}C`)), { type: 'history-forward' }); // Any+Right
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[5;${mod}~`)), { type: 'screen-page-up' }); // Any+PageUp
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[6;${mod}~`)), { type: 'screen-page-down' }); // Any+PageDown
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}H`)), { type: 'screen-home' }); // Any+Home
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}F`)), { type: 'screen-end' }); // Any+End
+  }
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[5~')), { type: 'page-up' }); // Plain PageUp
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[6~')), { type: 'page-down' }); // Plain PageDown
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[H')), { type: 'home' }); // Plain Home
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[F')), { type: 'end' }); // Plain End
   assert.deepEqual(resolveFileListKey(keyOf('<')), { type: 'history-back' });
   assert.deepEqual(resolveFileListKey(keyOf('>')), { type: 'history-forward' });
   assert.deepEqual(resolveFileListKey(keyOf('\x08')), { type: 'history-back' }); // Ctrl+Backspace (BS)
-  assert.deepEqual(resolveFileListKey(keyOf('\x1b[127;5u')), { type: 'history-back' }); // Ctrl+Backspace (CSI-u)
+  for (const mod of [2, 3, 4, 5, 6, 7, 8]) {
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[127;${mod}u`)), { type: 'history-back' }); // Any+Backspace (CSI-u)
+  }
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b\x7f')), { type: 'history-back' }); // Alt+Backspace (ESC DEL)
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b\x7f'), { searchActive: true }), { type: 'history-back', clearSearch: true });
   assert.deepEqual(resolveFileListKey(keyOf('\x7f')), { type: 'parent' }); // Plain Backspace (DEL)
+  assert.deepEqual(resolveFileListKey(keyOf('\x7f'), { searchActive: true }), { type: 'search-backspace' });
   assert.equal(resolveWorkspaceSlot(keyOf('~')), '~');
   assert.equal(resolveWorkspaceSlot(keyOf('&')), '7');
   assert.equal(resolveWorkspaceSlot(keyOf('(')), '9');
@@ -76,14 +113,17 @@ test('Jump search keeps -, ., _ as search chars and exits cleanly on command key
   assert.equal(resolveFileListKey(keyOf('a'), { searchActive: false }).type, 'jump-search');
   assert.equal(resolveFileListKey(keyOf('-'), { searchActive: true }).type, 'jump-search');
   assert.equal(resolveFileListKey(keyOf('-'), { searchActive: false }).type, 'deselect-pattern');
-  assert.equal(resolveFileListKey(keyOf('L'), { searchActive: true }).type, 'next-match');
   assert.deepEqual(resolveFileListKey(keyOf('['), { searchActive: true }), { type: 'prev-match' });
   assert.deepEqual(resolveFileListKey(keyOf(']'), { searchActive: true }), { type: 'next-match' });
+  assert.deepEqual(resolveFileListKey(keyOf('{'), { searchActive: true }), { type: 'prev-match' });
+  assert.deepEqual(resolveFileListKey(keyOf('}'), { searchActive: true }), { type: 'next-match' });
   assert.deepEqual(resolveFileListKey(keyOf('['), { searchActive: false }), { type: 'prev-match' });
   assert.deepEqual(resolveFileListKey(keyOf(']'), { searchActive: false }), { type: 'next-match' });
+  assert.deepEqual(resolveFileListKey(keyOf('{'), { searchActive: false }), { type: 'prev-match' });
+  assert.deepEqual(resolveFileListKey(keyOf('}'), { searchActive: false }), { type: 'next-match' });
   assert.deepEqual(resolveFileListKey(keyOf('/'), { searchActive: false }), { type: 'find' });
   const cmdDuringSearch = resolveFileListKey(keyOf('D'), { searchActive: true });
-  assert.equal(cmdDuringSearch.type, 'delete');
+  assert.equal(cmdDuringSearch.type, 'drive-menu');
   assert.equal(cmdDuringSearch.clearSearch, true);
 });
 
@@ -171,6 +211,42 @@ test('Combined modifier chords (Ctrl+Shift, Ctrl+Alt, Shift+Alt, Ctrl+Shift+Alt)
   assert.equal(resolveWorkspaceSlot(keyOf('\x1b[49;6u')), '1'); // Ctrl+Shift+1
   assert.equal(resolveWorkspaceSlot(keyOf('\x1b!')), '1'); // Alt+Shift+1
 
+  // Symbol keys accept plain, Alt, Ctrl, and combined Ctrl/Alt/Shift chords uniformly
+  const symbolCases = [
+    ['*', 'invert-selection'],
+    ['+', 'select-pattern'],
+    ['-', 'deselect-pattern'],
+    ['/', 'find'],
+    ['[', 'prev-match'],
+    ['{', 'prev-match'],
+    [']', 'next-match'],
+    ['}', 'next-match'],
+    ['<', 'history-back'],
+    ['>', 'history-forward'],
+    ['=', 'invert-selection'],
+    [',', 'insert-filename'],
+    ['.', 'start-dir'],
+    ['\\', 'root'],
+    ['?', 'help'],
+  ];
+  for (const [sym, expected] of symbolCases) {
+    const cp = sym.codePointAt(0);
+    assert.equal(resolveFileListKey(keyOf(sym)).type, expected, `plain ${sym}`);
+    assert.equal(resolveFileListKey(keyOf(`\x1b[${cp};3u`)).type, expected, `Alt+${sym}`);
+    assert.equal(resolveFileListKey(keyOf(`\x1b[${cp};5u`)).type, expected, `Ctrl+${sym}`);
+    assert.equal(resolveFileListKey(keyOf(`\x1b[${cp};7u`)).type, expected, `Ctrl+Alt+${sym}`);
+  }
+  // Kitty shifted symbol chords (primary:shifted;modifier u) with Shift / Ctrl+Shift / Alt+Shift
+  assert.equal(resolveFileListKey(keyOf('\x1b[47:63;2u')).type, 'help'); // Shift+/ (?)
+  assert.equal(resolveFileListKey(keyOf('\x1b[47:63;6u')).type, 'help'); // Ctrl+Shift+/ (?)
+  assert.equal(resolveFileListKey(keyOf('\x1b[61:43;6u')).type, 'select-pattern'); // Ctrl+Shift+= (+)
+  assert.equal(resolveFileListKey(keyOf('\x1b[44:60;4u')).type, 'history-back'); // Alt+Shift+, (<)
+  assert.equal(resolveFileListKey(keyOf('\x1b[46:62;6u')).type, 'history-forward'); // Ctrl+Shift+. (>)
+  assert.equal(resolveFileListKey(keyOf('\x1b[56:42;6u')).type, 'invert-selection'); // Ctrl+Shift+8 (*)
+  assert.equal(resolveFileListKey(keyOf('\x1b[91:123;6u'), { searchActive: true }).type, 'prev-match'); // Ctrl+Shift+[ ({)
+  assert.equal(resolveFileListKey(keyOf('\x1b[93:125;8u'), { searchActive: true }).type, 'next-match'); // Ctrl+Alt+Shift+] (})
+  assert.equal(resolveFileListKey(keyOf('\x1b[32;2u')).type, 'toggle-selection'); // Shift+Space
+
   // SetupView with combined modifiers
   const { SetupController } = await import('../../src/ui/views/SetupView.js');
   const { DEFAULT_CONFIG } = await import('../../src/config/schema.js');
@@ -202,4 +278,16 @@ test('Combined modifier chords (Ctrl+Shift, Ctrl+Alt, Shift+Alt, Ctrl+Shift+Alt)
   const { TextEditorBuffer } = await import('../../src/core/text-editor-buffer.js');
   const buf = new TextEditorBuffer('hello');
   assert.equal(buf.handleKey(keyOf('\x1b[99;6u'), { useSystemClipboard: false }), true);
+});
+
+
+test('dot returns from another location to the launch directory', async () => {
+  const app = new MdirApp({ startPath: '/launch', platform: 'linux' });
+  app.workspaces = new WorkspaceManager({ launchLocation: localLocation('/launch', 'linux'), homeDir: '/home', platform: 'linux' });
+  app.workspaces.current.location = localLocation('/other', 'linux');
+  let loaded;
+  app.loadLocation = async (location, options) => { loaded = { location, options }; app.workspaces.current.location = location; };
+  await app.executeFileListAction(resolveFileListKey(keyOf('.')));
+  assert.equal(app.ws.location.path, '/launch');
+  assert.equal(loaded.options.recordHistory, true);
 });

@@ -83,6 +83,34 @@ export class MillerColumnsState {
     col.cursor = Math.min(col.entries.length - 1, col.cursor + 1);
   }
 
+  moveHome() {
+    this.#searchBuffer = '';
+    const col = this.activeColumn;
+    if (!col || !col.entries.length) return;
+    col.cursor = 0;
+  }
+
+  moveEnd() {
+    this.#searchBuffer = '';
+    const col = this.activeColumn;
+    if (!col || !col.entries.length) return;
+    col.cursor = col.entries.length - 1;
+  }
+
+  movePageUp(step = 10) {
+    this.#searchBuffer = '';
+    const col = this.activeColumn;
+    if (!col || !col.entries.length) return;
+    col.cursor = Math.max(0, col.cursor - Math.max(1, step));
+  }
+
+  movePageDown(step = 10) {
+    this.#searchBuffer = '';
+    const col = this.activeColumn;
+    if (!col || !col.entries.length) return;
+    col.cursor = Math.min(col.entries.length - 1, col.cursor + Math.max(1, step));
+  }
+
   async enterChild() {
     this.#searchBuffer = '';
     const col = this.activeColumn;

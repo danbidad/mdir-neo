@@ -3,6 +3,7 @@ import test from 'node:test';
 import { parseKeys } from '../../src/input/key-parser.js';
 import { FKEY_ACTIONS, resolveFileListKey } from '../../src/input/keymap.js';
 import {
+  buildMcdPulldownCategories,
   buildPulldownCategories,
   createPulldownMenuState,
   handlePulldownMenuKey,
@@ -29,9 +30,9 @@ const ALL_ACTIONS = [
   'clipboard-copy', 'clipboard-cut', 'clipboard-paste', 'attributes', 'insert-filename',
   'toggle-selection', 'toggle-all', 'invert-selection', 'select-same-ext',
   'select-pattern', 'deselect-pattern', 'find', 'next-match',
-  'parent', 'root', 'dir-picker', 'history', 'mcd', 'bookmarks', 'sftp',
+  'parent', 'root', 'start-dir', 'dir-picker', 'drive-menu', 'history', 'mcd', 'bookmarks', 'sftp',
   'sort-menu', 'columns-cycle', 'toggle-hidden', 'force-redraw',
-  'archive-menu', 'toggle-cmdline', 'job-menu', 'my-menu', 'setup', 'help', 'quit',
+  'archive-menu', 'link-menu', 'toggle-cmdline', 'job-menu', 'my-menu', 'setup', 'help', 'quit',
 ];
 
 function allItems(categories) {
@@ -61,9 +62,9 @@ test('F9 during active jump search opens pulldown without clearing the search te
   assert.equal('clearSearch' in res, false);
 });
 
-test('buildPulldownCategories returns 6 categories with all 42 implemented main actions', () => {
+test('buildPulldownCategories returns 6 categories with all 45 implemented main actions', () => {
   // Contract: the pulldown menu must expose every currently implemented main feature
-  // (user request: "현재 구현된 모든 기능을 다 넣어라") — 39 file-list actions plus 3
+  // (user request: "현재 구현된 모든 기능을 다 넣어라") — 42 file-list actions plus 3
   // workspace-slot entries (~ / 9 / 0), excluding separator rows.
   const categories = buildPulldownCategories(FULL_CONTEXT);
   assert.equal(categories.length, 6);
@@ -71,18 +72,21 @@ test('buildPulldownCategories returns 6 categories with all 42 implemented main 
   assert.deepEqual(categories.map(c => c.label), ['파일', '선택', '탐색', '보기', '도구', '시스템']);
 
   const items = allItems(categories);
-  assert.equal(items.length, 42);
+  assert.equal(items.length, 45);
   for (const actionType of ALL_ACTIONS) {
     assert.ok(findItem(categories, actionType), `missing action: ${actionType}`);
   }
   const slots = items.filter(item => item.action.type === 'workspace-slot').map(item => item.action.slot);
   assert.deepEqual([...slots].sort(), ['0', '9', '~']);
 
-  // Every entry is actionable: carries id, label, shortcut and an action payload.
+  // Every entry is actionable: carries id, label, shortcut (empty allowed for menu-only items like force-redraw) and an action payload.
   for (const item of items) {
     assert.equal(typeof item.id, 'string');
     assert.ok(item.label.length > 0);
-    assert.ok(typeof item.shortcut === 'string' && item.shortcut.length > 0);
+    assert.equal(typeof item.shortcut, 'string');
+    if (item.id !== 'force-redraw') {
+      assert.ok(item.shortcut.length > 0, `missing shortcut: ${item.id}`);
+    }
     assert.equal(typeof item.action.type, 'string');
   }
   // With a full context nothing is disabled.
@@ -117,10 +121,21 @@ test('buildPulldownCategories disables context-dependent items with reasons', ()
   }
   // Context-free actions stay enabled regardless.
   for (const id of ['open', 'mkdir', 'toggle-all', 'invert-selection', 'select-pattern',
-    'find', 'parent', 'root', 'dir-picker', 'history', 'mcd', 'bookmarks', 'sftp',
+    'find', 'parent', 'root', 'start-dir', 'dir-picker', 'history', 'mcd', 'bookmarks', 'sftp',
     'sort-menu', 'columns-cycle', 'toggle-hidden', 'force-redraw',
-    'archive-menu', 'toggle-cmdline', 'job-menu', 'my-menu', 'setup', 'help', 'quit']) {
+    'archive-menu', 'link-menu', 'toggle-cmdline', 'job-menu', 'my-menu', 'setup', 'help', 'quit']) {
     assert.notEqual(findItem(categories, id).disabled, true, `${id} must stay enabled`);
+  }
+});
+
+test('pulldown exposes link menu locally and keeps search navigation on brackets', () => {
+  const categories = buildPulldownCategories(FULL_CONTEXT);
+  assert.equal(findItem(categories, 'link-menu').shortcut, 'Shift+L');
+  assert.equal(findItem(categories, 'next-match').shortcut, '] / }');
+  for (const [scheme, reason] of [['archive', /압축/], ['sftp', /SFTP/]]) {
+    const item = findItem(buildPulldownCategories({ ...FULL_CONTEXT, scheme }), 'link-menu');
+    assert.equal(item.disabled, true);
+    assert.match(item.disabledReason, reason);
   }
 });
 

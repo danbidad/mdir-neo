@@ -4,22 +4,35 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  computeDirectorySize,
   expandEllipsisNode,
   filterSpatialRows,
   findBestNodeForPath,
   flattenSpatialMap,
+  insertDirectoryNode,
   jumpSearchMap,
   loadMcdCache,
   moveFirstChild,
   moveParent,
   moveSameDepth,
   refreshDepthFourChildren,
+  removeDirectoryNode,
+  renameDirectoryNode,
   saveMcdCache,
   scanSpatialMap,
 } from '../../src/core/mcd-map.js';
 import { MillerColumnsState } from '../../src/core/miller-columns.js';
 import { DirPickerController } from '../../src/ui/modals/DirPickerModal.js';
-import { computeMcdScrollPlan } from '../../src/ui/views/McdSpatialView.js';
+import {
+  buildNcdLayout,
+  computeMcdScrollPlan,
+  findMcdDiagonalTarget,
+  findMcdPageTarget,
+  renderMcdView,
+  selectMcdFunctionKeys,
+} from '../../src/ui/views/McdSpatialView.js';
+import { ScreenBuffer } from '../../src/renderer/screen-buffer.js';
+import { resolveTheme } from '../../src/config/themes/index.js';
 import { parseKeys } from '../../src/input/key-parser.js';
 
 const keyOf = raw => parseKeys(raw, { flushEscape: true }).events[0];
@@ -293,4 +306,257 @@ test('computeMcdScrollPlan moves directly within one screen and animates interme
   assert.equal(jumpUp.animate, true);
   assert.equal(jumpUp.frames[jumpUp.frames.length - 1], 2);
   assert.ok(jumpUp.frames[0] < 41 && jumpUp.frames[0] > 2);
+});
+
+test('findMcdDiagonalTarget moves to immediate line above or nearest visible up+right node for Shift/Ctrl/Alt Up and Right', () => {
+  // Tree layout (y by row):
+  // y=0: / -> home -> ubuntu -> devenv -> cli
+  // y=1:                        work   -> app
+  // y=2:                               -> docs
+  // y=3:      media
+  // y=4:      mnt
+  // y=5:      opt  -> containerd
+  const tree = {
+    name: '/', path: '/', depth: 0, hasSubdirs: true, children: [
+      {
+        name: 'home', path: '/home', depth: 1, hasSubdirs: true, children: [
+          {
+            name: 'ubuntu', path: '/home/ubuntu', depth: 2, hasSubdirs: true, children: [
+              {
+                name: 'devenv', path: '/home/ubuntu/devenv', depth: 3, hasSubdirs: true, children: [
+                  { name: 'cli', path: '/home/ubuntu/devenv/cli', depth: 4, hasSubdirs: false, children: [] },
+                ],
+              },
+              {
+                name: 'work', path: '/home/ubuntu/work', depth: 3, hasSubdirs: true, children: [
+                  { name: 'app', path: '/home/ubuntu/work/app', depth: 4, hasSubdirs: false, children: [] },
+                  { name: 'docs', path: '/home/ubuntu/work/docs', depth: 4, hasSubdirs: false, children: [] },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      { name: 'media', path: '/media', depth: 1, hasSubdirs: false, children: [] },
+      { name: 'mnt', path: '/mnt', depth: 1, hasSubdirs: false, children: [] },
+      {
+        name: 'opt', path: '/opt', depth: 1, hasSubdirs: true, children: [
+          { name: 'containerd', path: '/opt/containerd', depth: 2, hasSubdirs: false, children: [] },
+        ],
+      },
+    ],
+  };
+
+  const rows = flattenSpatialMap(tree);
+  const idxOf = name => rows.findIndex(r => r.node.name === name);
+  const layout = buildNcdLayout(rows, 120, 4);
+  const viewport = { scrollTop: 0, height: 20, scrollX: 0, width: 120 };
+
+  // Up: immediately 1 line above in same column ('mnt' at y=4 -> 'media' at y=3)
+  assert.equal(findMcdDiagonalTarget(rows, idxOf('mnt'), layout, viewport, 'up'), idxOf('media'));
+
+  // Up: gap above in same column ('media' at d=1, y=3 -> 'docs' at d=4, y=2 is nearest visible up+right)
+  assert.equal(findMcdDiagonalTarget(rows, idxOf('media'), layout, viewport, 'up'), idxOf('docs'));
+
+  // Right: leaf node with no direct child ('containerd' at d=2, y=5 -> nearest right column d=3 up is 'work' at y=1)
+  assert.equal(findMcdDiagonalTarget(rows, idxOf('containerd'), layout, viewport, 'right'), idxOf('work'));
+
+  // Right: leaf node at d=1 ('media' at d=1, y=3 -> nearest right column d=2 up is 'ubuntu' at y=0)
+  assert.equal(findMcdDiagonalTarget(rows, idxOf('media'), layout, viewport, 'right'), idxOf('ubuntu'));
+
+  // Viewport clipping: when scrollTop=3, nodes at y<3 are off-screen so no visible up+right candidate for 'media'
+  assert.equal(
+    findMcdDiagonalTarget(rows, idxOf('media'), layout, { scrollTop: 3, height: 10, scrollX: 0, width: 120 }, 'up'),
+    -1,
+  );
+  assert.equal(
+    findMcdDiagonalTarget(rows, idxOf('containerd'), layout, { scrollTop: 3, height: 10, scrollX: 0, width: 120 }, 'right'),
+    -1,
+  );
+});
+
+test('renderMcdView centers M/C/D header and formats footer shortcuts with Any+ and :', () => {
+  const children = Array.from({ length: 20 }, (_, i) => ({
+    name: `dir${String(i).padStart(2, '0')}`,
+    path: `/dir${String(i).padStart(2, '0')}`,
+    depth: 1,
+    hasSubdirs: false,
+    children: [],
+  }));
+  const tree = { name: '/', path: '/', depth: 0, hasSubdirs: true, children };
+  const rows = flattenSpatialMap(tree);
+  const theme = resolveTheme('mdir');
+  const buf = new ScreenBuffer(80, 16);
+
+  renderMcdView(buf, {
+    stage: 'map',
+    rows,
+    cursor: 10,
+    scrollTop: 5,
+    maxDepth: 3,
+    rootPath: '/',
+  }, theme);
+
+  const lines = buf.toPlainLines();
+  const title = 'MdirNEO Change Directory';
+  const expectedCol = Math.floor((80 - title.length) / 2);
+  assert.equal(lines[0].slice(expectedCol, expectedCol + title.length), title);
+  assert.equal(buf.getCell(expectedCol, 0).fg, 'red');      // M
+  assert.equal(buf.getCell(expectedCol + 1, 0).fg, 'black'); // d
+  assert.equal(buf.getCell(expectedCol + 8, 0).fg, 'red');   // C
+  assert.equal(buf.getCell(expectedCol + 9, 0).fg, 'black'); // h
+  assert.equal(buf.getCell(expectedCol + 15, 0).fg, 'red');  // D
+  assert.equal(buf.getCell(expectedCol + 16, 0).fg, 'black'); // i
+
+  // No arrow glyphs on vertical tree lines
+  assert.ok(!lines[1].includes('▲'));
+  assert.ok(!lines[13].includes('▼'));
+
+  // Footer uses MainScreenView slot+divider structure; on 80 cols (10 keys), drops F1 and F12
+  const footer = lines[15];
+  assert.ok(footer.includes('│'));
+  assert.ok(footer.startsWith('F2이름'));
+  assert.ok(footer.includes('11북'));
+  assert.ok(!footer.includes('도움'));
+  assert.ok(!footer.includes('종료'));
+
+  // Wide terminal (96 cols) shows all 12 function keys starting with F1도움 and ending with 12종료
+  const wideBuf = new ScreenBuffer(96, 16);
+  renderMcdView(wideBuf, { stage: 'map', rows, cursor: 10, scrollTop: 5, maxDepth: 3, rootPath: '/' }, theme);
+  const wideFooter = wideBuf.toPlainLines()[15];
+  assert.ok(wideFooter.startsWith('F1도움'));
+  assert.ok(wideFooter.includes('│'));
+  assert.ok(wideFooter.includes('9메뉴'));
+  assert.ok(wideFooter.includes('12종료'));
+
+  // Exact width-narrowing drop order: F1 -> F12..F9 -> F3, F4 -> F8..F5
+  assert.deepEqual(selectMcdFunctionKeys(96).map(([n]) => n), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+  assert.deepEqual(selectMcdFunctionKeys(88).map(([n]) => n), [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+  assert.deepEqual(selectMcdFunctionKeys(80).map(([n]) => n), [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+  assert.deepEqual(selectMcdFunctionKeys(72).map(([n]) => n), [2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.deepEqual(selectMcdFunctionKeys(64).map(([n]) => n), [2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.deepEqual(selectMcdFunctionKeys(56).map(([n]) => n), [2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual(selectMcdFunctionKeys(48).map(([n]) => n), [2, 4, 5, 6, 7, 8]);
+  assert.deepEqual(selectMcdFunctionKeys(40).map(([n]) => n), [2, 5, 6, 7, 8]);
+  assert.deepEqual(selectMcdFunctionKeys(32).map(([n]) => n), [2, 5, 6, 7]);
+  assert.deepEqual(selectMcdFunctionKeys(24).map(([n]) => n), [2, 5, 6]);
+});
+
+test('findMcdPageTarget jumps by viewport height within same depth and MillerColumns supports Home/End/PageUp/PageDown', async () => {
+  const children = Array.from({ length: 30 }, (_, i) => ({
+    name: `d${String(i).padStart(2, '0')}`,
+    path: `/d${String(i).padStart(2, '0')}`,
+    depth: 1,
+    hasSubdirs: false,
+    children: [],
+  }));
+  const tree = { name: '/', path: '/', depth: 0, hasSubdirs: true, children };
+  const rows = flattenSpatialMap(tree);
+  const layout = buildNcdLayout(rows, 100, 3);
+
+  // PageDown from d00 (index 1, y=0) by pageHeight=10 -> step=9 -> d09 (index 10, y=9)
+  assert.equal(findMcdPageTarget(rows, 1, layout, 10, 1), 10);
+  // PageUp from d15 (index 16, y=15) by pageHeight=10 -> step=9 -> d06 (index 7, y=6)
+  assert.equal(findMcdPageTarget(rows, 16, layout, 10, -1), 7);
+  // Clamps to edges
+  assert.equal(findMcdPageTarget(rows, 25, layout, 10, 1), 30);
+  assert.equal(findMcdPageTarget(rows, 3, layout, 10, -1), 1);
+
+  const miller = new MillerColumnsState({
+    basePath: '/root',
+    listDirs: async () => Array.from({ length: 20 }, (_, i) => ({ name: `f${i}`, path: `/root/f${i}` })),
+  });
+  await miller.init('/root');
+  miller.moveEnd();
+  assert.equal(miller.selectedPath, '/root/f19');
+  miller.movePageUp(5);
+  assert.equal(miller.selectedPath, '/root/f14');
+  miller.moveHome();
+  assert.equal(miller.selectedPath, '/root/f0');
+  miller.movePageDown(6);
+  assert.equal(miller.selectedPath, '/root/f6');
+});
+
+test('renameDirectoryNode rewrites subtree paths and computeDirectorySize supports direct vs recursive modes', async () => {
+  const mapData = {
+    tree: {
+      name: '/', path: '/', depth: 0, hasSubdirs: true, children: [
+        {
+          name: 'old', path: '/old', depth: 1, hasSubdirs: true, children: [
+            { name: 'child', path: '/old/child', depth: 2, hasSubdirs: false, children: [] },
+          ],
+        },
+        { name: 'alpha', path: '/alpha', depth: 1, hasSubdirs: false, children: [] },
+      ],
+    },
+  };
+  const res = renameDirectoryNode(mapData, '/old', 'beta', { platform: 'linux' });
+  assert.equal(res.renamed, true);
+  assert.equal(mapData.tree.children[1].name, 'beta');
+  assert.equal(mapData.tree.children[1].children[0].path, '/beta/child');
+
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mdir-size-'));
+  try {
+    await fs.writeFile(path.join(tmp, 'a.bin'), Buffer.alloc(100));
+    await fs.mkdir(path.join(tmp, 'sub'));
+    await fs.writeFile(path.join(tmp, 'sub', 'b.bin'), Buffer.alloc(250));
+    const direct = await computeDirectorySize(tmp, { recursive: false });
+    assert.deepEqual(direct, { bytes: 100, files: 1, dirs: 0 });
+    const recursive = await computeDirectorySize(tmp, { recursive: true });
+    assert.deepEqual(recursive, { bytes: 350, files: 2, dirs: 1 });
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('insertDirectoryNode inserts new folder in sorted order before ellipsis and updates hasSubdirs', () => {
+  const mapData = {
+    tree: {
+      name: '/', path: '/', depth: 0, hasSubdirs: true, children: [
+        {
+          name: 'work', path: '/work', depth: 1, hasSubdirs: true, children: [
+            { name: 'alpha', path: '/work/alpha', depth: 2, hasSubdirs: false, children: [] },
+            { name: 'zeta', path: '/work/zeta', depth: 2, hasSubdirs: false, children: [] },
+            { name: '...', path: '/work', depth: 2, kind: 'ellipsis', totalChildren: 5, children: [] },
+          ],
+        },
+        { name: 'empty', path: '/empty', depth: 1, hasSubdirs: false, children: [] },
+      ],
+    },
+  };
+
+  const res1 = insertDirectoryNode(mapData, '/work', 'beta', { platform: 'linux' });
+  assert.equal(res1.inserted, true);
+  assert.deepEqual(mapData.tree.children[0].children.map(c => c.name), ['alpha', 'beta', 'zeta', '...']);
+
+  const res2 = insertDirectoryNode(mapData, '/empty', 'sub', { platform: 'linux' });
+  assert.equal(res2.inserted, true);
+  assert.equal(mapData.tree.children[1].hasSubdirs, true);
+  assert.deepEqual(mapData.tree.children[1].children.map(c => c.name), ['sub']);
+});
+
+test('removeDirectoryNode removes target folder in-place, updates parent hasSubdirs, and protects root', () => {
+  const mapData = {
+    tree: {
+      name: '/', path: '/', depth: 0, hasSubdirs: true, children: [
+        {
+          name: 'work', path: '/work', depth: 1, hasSubdirs: true, children: [
+            { name: 'temp', path: '/work/temp', depth: 2, hasSubdirs: false, children: [] },
+          ],
+        },
+        { name: 'keep', path: '/keep', depth: 1, hasSubdirs: false, children: [] },
+      ],
+    },
+  };
+
+  // Root cannot be removed
+  assert.deepEqual(removeDirectoryNode(mapData, '/', { platform: 'linux' }), { removed: false, parentPath: null });
+
+  // Removing only child updates parent.hasSubdirs to false
+  assert.deepEqual(removeDirectoryNode(mapData, '/work/temp', { platform: 'linux' }), { removed: true, parentPath: '/work' });
+  assert.equal(mapData.tree.children[0].children.length, 0);
+  assert.equal(mapData.tree.children[0].hasSubdirs, false);
+
+  // Removing non-existent path returns removed: false
+  assert.deepEqual(removeDirectoryNode(mapData, '/work/temp', { platform: 'linux' }), { removed: false, parentPath: null });
 });

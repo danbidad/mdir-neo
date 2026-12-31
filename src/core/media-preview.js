@@ -712,7 +712,7 @@ export async function loadPdfPage(filePath, page = 1, envInfo = {}) {
     lines: [
       'PDF 미리보기 도구(pdftotext 또는 mutool)가 설치되어 있지 않습니다.',
       '',
-      '상세 셋업(Shift+O) → [도구 감지·설치 안내]에서 OS별 설치 명령을 확인할 수 있습니다.',
+      '상세 셋업(Any+O) → [도구 감지·설치 안내]에서 OS별 설치 명령을 확인할 수 있습니다.',
       envInfo?.hasGui ? 'GUI 환경에서는 외부 기본 앱으로 열 수 있습니다.' : '',
     ].filter(Boolean),
   };

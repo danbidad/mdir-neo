@@ -128,10 +128,10 @@ export class SetupController {
       }
       case 'shortcuts':
         return [
-          { label: '파일 작업', value: 'Shift+C 복사 · X 잘라내기 · V 붙여넣기 · M 이동 · D 삭제 · R 이름변경 · K 폴더생성' },
-          { label: '보기·편집·압축', value: 'Shift+P/F3 보기 · Shift+E/F4 편집 · Shift+A 압축  F9 풀다운 메뉴 · Shift+I 속성' },
-          { label: '탐색·작업공간', value: 'Shift+T/F10 MCD · Shift+G 경로 · ~ 홈 · Shift+1~7 북마크 · Shift+9 압축 · Shift+0 SFTP' },
-          { label: '명령·메뉴', value: 'Tab 명령어모드 · , 파일명삽입 · Shift+J Job · Shift+Y mY menu · Shift+O 셋업 · F12/Shift+Q 종료' },
+          { label: '파일 작업', value: 'Any+C 복사 · X 잘라내기 · V 붙여넣기 · M 이동 · D 삭제 · R 이름변경 · K 폴더생성' },
+          { label: '보기·편집·압축', value: 'Any+P/F3 보기 · Any+E/F4 편집 · Any+A 압축  F9 풀다운 메뉴 · Any+I 속성' },
+          { label: '탐색·작업공간', value: 'Any+T/F10 MCD · Any+G 경로 · ~ 홈 · Any+1~7 북마크 · Any+9 압축 · Any+0 SFTP' },
+          { label: '명령·메뉴', value: 'Tab 명령어모드 · , 파일명삽입 · Any+J Job · Any+Y mY menu · Any+O 셋업 · F12/Any+Q 종료' },
         ];
       case 'mcd':
         return [
@@ -200,7 +200,7 @@ export function renderSetupView(buffer, setup, theme, { ascii = false, noColor =
   // Header
   const headerStyle = { fg: theme.headerFg, bg: theme.headerBg, bold: true };
   buffer.fillRect(0, 0, width, 1, headerStyle);
-  buffer.drawText(0, 0, ' MSET · MDIR 상세 셋업 (Shift/Alt/Ctrl+S · F2 저장 · Esc 취소)', headerStyle, width);
+  buffer.drawText(0, 0, ' MSET · MDIR 상세 셋업 (Any+S · F2 저장 · Esc 취소)', headerStyle, width);
 
   const bodyTop = 1;
   const bodyH = Math.max(3, height - 2);
@@ -244,5 +244,5 @@ export function renderSetupView(buffer, setup, theme, { ascii = false, noColor =
   // Footer
   const footerStyle = { fg: theme.footerFg, bg: theme.footerBg };
   buffer.fillRect(0, height - 1, width, 1, footerStyle);
-  buffer.drawText(0, height - 1, fitText(' ↑↓ 선택  Tab/←→ 영역 전환  Enter/Space 값 변경  Shift+S/F2 저장  Esc 취소', width).text, footerStyle, width);
+  buffer.drawText(0, height - 1, fitText(' ↑↓ 선택  Tab/←→ 영역 전환  Enter/Space 값 변경  Any+S/F2 저장  Esc 취소', width).text, footerStyle, width);
 }

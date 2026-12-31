@@ -117,31 +117,29 @@ export function renderMcdView(buffer, state, theme, { ascii = false, noColor = f
   const bgStyle = { fg: theme.mcdDir, bg: theme.mcdBg };
   buffer.fillRect(0, 0, width, height, bgStyle);
 
-  // Header bar (row 0): MdirIII Change Directory whiteBright bar with red M/D accents
-  const modeLabel = state.stage === 'miller' ? 'MCD [Miller Columns]' : `MCD [공간 지도 · 깊이 ${state.maxDepth}]`;
+  // Header bar (row 0): centered "MdirNEO Change Directory" with black text and red M / C / D initials
   const activePath = state.stage === 'miller'
     ? state.miller?.selectedPath ?? ''
     : state.rows[state.cursor]?.node.path ?? state.rootPath ?? '';
   const mcdHeadBg = state.scheme === 'sftp' ? theme.headerSftpBg : (theme.mcdHeaderBg ?? theme.headerBg);
   const mcdHeadFg = state.scheme === 'sftp' ? theme.headerSftpFg : (theme.mcdHeaderFg ?? theme.headerFg);
   const mcdHeadHi = state.scheme === 'sftp' ? theme.headerSftpFg : (theme.mcdHeaderHighlight ?? theme.headerHighlight);
-  const headerStyle = { fg: mcdHeadFg, bg: mcdHeadBg, bold: true };
-  const headerHiStyle = { fg: mcdHeadHi, bg: mcdHeadBg, bold: true };
+  const headerStyle = { fg: mcdHeadFg, bg: mcdHeadBg, bold: false };
+  const headerHiStyle = { fg: mcdHeadHi, bg: mcdHeadBg, bold: false };
   buffer.fillRect(0, 0, width, 1, headerStyle);
-  let hx = 1;
-  if (state.stage === 'miller') {
-    hx += buffer.drawText(hx, 0, 'M', headerHiStyle, width - hx);
-    hx += buffer.drawText(hx, 0, 'dirNEO Change ', headerStyle, width - hx);
-    hx += buffer.drawText(hx, 0, 'D', headerHiStyle, width - hx);
-    hx += buffer.drawText(hx, 0, 'irectory [Miller]  ', headerStyle, width - hx);
-  } else {
-    hx += buffer.drawText(hx, 0, 'M', headerHiStyle, width - hx);
-    hx += buffer.drawText(hx, 0, 'dirNEO Change ', headerStyle, width - hx);
-    hx += buffer.drawText(hx, 0, 'D', headerHiStyle, width - hx);
-    hx += buffer.drawText(hx, 0, `irectory [깊이 ${state.maxDepth}]  `, headerStyle, width - hx);
-  }
-  if (hx < width) {
-    buffer.drawText(hx, 0, fitMiddle(activePath, Math.max(10, width - hx - 1)).text, headerStyle, width - hx);
+  const titleSegments = [
+    ['M', headerHiStyle],
+    ['dirNEO ', headerStyle],
+    ['C', headerHiStyle],
+    ['hange ', headerStyle],
+    ['D', headerHiStyle],
+    ['irectory', headerStyle],
+  ];
+  const titleLen = titleSegments.reduce((sum, [text]) => sum + text.length, 0);
+  let hx = Math.max(0, Math.floor((width - titleLen) / 2));
+  for (const [text, style] of titleSegments) {
+    if (hx >= width) break;
+    hx += buffer.drawText(hx, 0, text, style, width - hx);
   }
 
   const footerRows = compact ? 1 : 2;
@@ -158,7 +156,7 @@ export function renderMcdView(buffer, state, theme, { ascii = false, noColor = f
   } else if (width < 50) {
     renderCompactVerticalMap(buffer, state, theme, { top: bodyTop, height: bodyHeight, width, noColor });
   } else {
-    renderNcdSpatialMap(buffer, state, theme, { top: bodyTop, height: bodyHeight, width, box, noColor });
+    renderNcdSpatialMap(buffer, state, theme, { top: bodyTop, height: bodyHeight, width, ascii, box, noColor });
   }
 
   // Footer row 1: current path / deep-path hint / jump search (matches MdirIII MCD blue bg + white text)
@@ -189,7 +187,7 @@ export function renderMcdView(buffer, state, theme, { ascii = false, noColor = f
     buffer.drawText(Math.max(0, width - searchWidth), statusY, searchInfo, searchStyle, searchWidth);
   }
 
-  // Footer row 2: hints (MdirIII MCD whiteBright bar with red key highlights and black labels)
+  // Footer row 2: MDIR III function key bar (same slot/divider structure as MainScreenView, keeping MCD footer colors)
   if (!compact) {
     const hintY = height - 1;
     const fBg = theme.mcdFooterBg ?? theme.footerBg;
@@ -197,23 +195,44 @@ export function renderMcdView(buffer, state, theme, { ascii = false, noColor = f
     const fKeyFg = theme.mcdFooterKeyFg ?? theme.footerHighlight;
     const hintStyle = { fg: fFg, bg: fBg };
     const keyStyle = { fg: fKeyFg, bg: fBg, bold: true };
+    const divStyle = { fg: fFg, bg: fBg };
     buffer.fillRect(0, hintY, width, 1, hintStyle);
-    const pairs = state.stage === 'miller'
-      ? [
-          ['↑↓', '-이동'], ['→', '-하위'], ['←', '-상위'], ['Enter', '-선택'],
-          ['Esc', '-지도'], ['Shift+K', '-생성'], ['Shift+R', '-이름'], ['Shift+D', '-삭제'],
-        ]
-      : [
-          ['↑↓', '-같은깊이'], ['←', '-부모'], ['→', '-자식'], ['+/-', '-열닫'],
-          ['Shift+Z', '-숨김'], ['Shift+U', '-재스캔'], ['F10/Esc', '-취소'], ['Shift+Q', '-종료'],
-        ];
-    let fx = 1;
-    for (const [k, label] of pairs) {
-      if (fx >= width) break;
-      fx += buffer.drawText(fx, hintY, k, keyStyle, width - fx);
-      fx += buffer.drawText(fx, hintY, label + ' ', hintStyle, width - fx);
+
+    const visibleKeys = selectMcdFunctionKeys(width);
+    const count = visibleKeys.length;
+    if (count > 0) {
+      const slotW = Math.floor(width / count);
+      for (let i = 0; i < count; i++) {
+        const [num, label] = visibleKeys[i];
+        const x = i * slotW;
+        const numText = i === 0 ? `F${num}` : String(num);
+        const nw = buffer.drawText(x, hintY, numText, keyStyle, slotW);
+        const labelBudget = Math.max(0, slotW - nw - (i < count - 1 ? 1 : 0));
+        buffer.drawText(x + nw, hintY, fitText(label, labelBudget).text, hintStyle, labelBudget);
+        if (i < count - 1 && x + slotW - 1 < width) {
+          buffer.setCell(x + slotW - 1, hintY, box.v, 1, divStyle);
+        }
+      }
     }
   }
+}
+
+const MCD_FKEYS = Object.freeze([
+  [1, '도움'], [2, '이름'], [3, '크기'], [4, '열닫'],
+  [5, '복사'], [6, '이동'], [7, '생성'], [8, '삭제'],
+  [9, '메뉴'], [10, '취소'], [11, '북마크'], [12, '종료'],
+]);
+
+// Priority order in which MCD function keys are hidden when terminal width narrows:
+// F1 first, then F12 -> F11 -> F10 -> F9, then F3 -> F4, then remaining from the back (F8 -> F5).
+const MCD_FKEY_DROP_ORDER = Object.freeze([1, 12, 11, 10, 9, 3, 4, 8, 7, 6, 5]);
+const MCD_FKEY_MIN_SLOT_W = 8;
+
+export function selectMcdFunctionKeys(width) {
+  const maxVisible = Math.max(1, Math.min(MCD_FKEYS.length, Math.floor(width / MCD_FKEY_MIN_SLOT_W)));
+  const dropCount = MCD_FKEYS.length - maxVisible;
+  const hidden = new Set(MCD_FKEY_DROP_ORDER.slice(0, dropCount));
+  return MCD_FKEYS.filter(([num]) => !hidden.has(num));
 }
 
 const ncdLayoutCache = new WeakMap();
@@ -267,7 +286,7 @@ export function buildNcdLayout(rows, width, maxDepth = 3) {
   // Measure per-depth widths using p90 + caps so a single UUID/hash folder never bloats a column,
   // while keeping normal folder names readable (preferring 2-line width only when space is tight).
   // Deep chains beyond maxDepth (4, 5, 6...) are all laid out and scrolled horizontally when wider than the viewport.
-  const minColW = 12;
+  const minColW = 16;
   const twoLineMinW = 18;
   const maxInnerCap = 26;
   const maxLeafCap = 36;
@@ -506,7 +525,121 @@ export function computeMcdScrollPlan(oldY, newY, currentTop, viewportHeight, tot
   return { animate: true, startTop, targetTop, frames };
 }
 
-function renderNcdSpatialMap(buffer, state, theme, { top, height, width, box, noColor }) {
+/**
+ * Find the nearest target node for modified (Shift/Ctrl/Alt) Up or Right diagonal
+ * movement within the currently visible MCD spatial map viewport.
+ */
+export function findMcdDiagonalTarget(rows, cursor, layout, {
+  scrollTop = 0,
+  height = 1,
+  scrollX = 0,
+  width = 80,
+}, direction) {
+  if (!rows?.length || cursor < 0 || cursor >= rows.length || !layout) return -1;
+  const curRow = rows[cursor];
+  const curDepth = curRow.depth;
+  const curY = layout.nodeY[cursor];
+  if (curY < 0) return -1;
+
+  const viewTop = Math.max(0, scrollTop);
+  const viewBottom = viewTop + Math.max(1, height) - 1;
+  const viewLeft = Math.max(0, scrollX);
+  const viewRight = viewLeft + Math.max(1, width) - 1;
+  const getNodeY = idx => layout.nodeY[idx];
+
+  const isColVisible = d => {
+    if (d < 0 || d > layout.depthCount) return false;
+    const x0 = layout.colX[d];
+    const x1 = x0 + layout.colW[d] - 1;
+    return x1 >= viewLeft && x0 <= viewRight;
+  };
+
+  if (direction === 'up') {
+    let bestIdx = -1;
+    let bestDy = Infinity;
+    let bestDd = Infinity;
+
+    for (let d = curDepth; d <= layout.depthCount; d++) {
+      if (!isColVisible(d)) continue;
+      const list = layout.colRows[d];
+      if (!list?.length) continue;
+      const start = lowerBoundY(list, viewTop, getNodeY);
+      for (let k = start; k < list.length; k++) {
+        const idx = list[k];
+        const y = layout.nodeY[idx];
+        if (y >= curY || y > viewBottom) break;
+        const dy = curY - y;
+        const dd = d - curDepth;
+        if (dy < bestDy || (dy === bestDy && dd < bestDd)) {
+          bestDy = dy;
+          bestDd = dd;
+          bestIdx = idx;
+        }
+      }
+    }
+    return bestIdx;
+  }
+
+  if (direction === 'right') {
+    let bestIdx = -1;
+    let bestDd = Infinity;
+    let bestDy = Infinity;
+
+    for (let d = curDepth + 1; d <= layout.depthCount; d++) {
+      if (!isColVisible(d)) continue;
+      const list = layout.colRows[d];
+      if (!list?.length) continue;
+      const start = lowerBoundY(list, viewTop, getNodeY);
+      for (let k = start; k < list.length; k++) {
+        const idx = list[k];
+        const y = layout.nodeY[idx];
+        if (y > curY || y > viewBottom) break;
+        const dd = d - curDepth;
+        const dy = curY - y;
+        if (dd < bestDd || (dd === bestDd && dy < bestDy)) {
+          bestDd = dd;
+          bestDy = dy;
+          bestIdx = idx;
+        }
+      }
+    }
+    return bestIdx;
+  }
+
+  return -1;
+}
+
+/**
+ * Find the target row index for PageUp (`direction < 0`) or PageDown (`direction > 0`)
+ * in the MCD spatial map, jumping approximately `pageHeight - 1` rows within the same depth.
+ */
+export function findMcdPageTarget(rows, cursor, layout, pageHeight, direction) {
+  if (!rows?.length || cursor < 0 || cursor >= rows.length || !layout) return cursor;
+  const curDepth = rows[cursor].depth;
+  const curY = layout.nodeY[cursor];
+  const list = layout.colRows[curDepth];
+  if (!list?.length || curY < 0) return cursor;
+
+  const step = Math.max(1, Math.floor(pageHeight) - 1);
+  const targetY = direction < 0 ? curY - step : curY + step;
+
+  let bestIdx = cursor;
+  let bestDist = Infinity;
+  for (let k = 0; k < list.length; k++) {
+    const idx = list[k];
+    const y = layout.nodeY[idx];
+    if (direction < 0 && y >= curY) continue;
+    if (direction > 0 && y <= curY) continue;
+    const dist = Math.abs(y - targetY);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = idx;
+    }
+  }
+  return bestIdx;
+}
+
+function renderNcdSpatialMap(buffer, state, theme, { top, height, width, ascii = false, box, noColor }) {
   const { rows, cursor } = state;
   if (!rows?.length) {
     buffer.drawText(2, top + 1, '(표시할 폴더가 없습니다)', { fg: theme.hidden, bg: theme.mcdBg }, width - 4);

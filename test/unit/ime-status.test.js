@@ -72,31 +72,28 @@ test('IME policy switches to English once on entry, pauses on focus-out, and nev
   assert.equal(current, 'hangul');
   assert.deepEqual(writes, [english]);
 
-  // Focus-out ('paused') restores saved IME if forced and stops polling/writing.
+  // Focus-out ('paused') stops polling/writing without restoring previous non-ASCII IME.
   current = english;
   await until(() => monitor.mode === 'en');
+  const writesBeforePause = writes.length;
   monitor.setPolicy('paused');
-  await until(() => current === 'hangul');
-  const writesAfterPause = writes.length;
   await delay(25);
-  assert.equal(writes.length, writesAfterPause);
+  assert.equal(current, english);
+  assert.equal(writes.length, writesBeforePause);
 
-  // Focus-in back to 'en' switches to English once again.
-  monitor.setPolicy('en');
-  await until(() => current === english && monitor.mode === 'en');
-
-  // Entering text input ('free') restores saved Hangul and tracks user's switch to Japanese.
+  // Entering text input ('free') leaves IME as-is and tracks user switches without restoring.
   monitor.setPolicy('free');
-  await until(() => current === 'hangul' && monitor.mode === 'ko');
+  await delay(20);
+  assert.equal(current, english);
   current = 'mozc-jp';
   await until(() => lastRead === 'mozc-jp');
 
-  // Leaving text input switches back to English once; dispose restores latest user IME ('mozc-jp').
+  // Leaving text input switches back to English once; dispose never restores back to non-ASCII.
   monitor.setPolicy('en');
   await until(() => current === english && monitor.mode === 'en');
   await monitor.dispose();
   await monitor.dispose();
-  assert.equal(current, 'mozc-jp');
+  assert.equal(current, english);
 });
 
 test('app selects IME policy from active screen, modal, and terminal focus', async () => {
@@ -136,13 +133,13 @@ test('app selects IME policy from active screen, modal, and terminal focus', asy
   assert.equal(policy, 'en');
 });
 
-test('Windows v3 IME helper compiles and exits when stdin closes', {
+test('Windows v4 IME helper compiles and exits when stdin closes', {
   skip: process.platform !== 'win32',
 }, async t => {
   const cache = await mkdtemp(path.join(tmpdir(), 'mdir-ime-test-'));
   t.after(() => rm(cache, { recursive: true, force: true }));
   const binary = await ensureHelperBinary(cache);
-  assert.equal(binary, path.join(cache, 'bin', 'mdir-ime-monitor-v3.exe'));
+  assert.equal(binary, path.join(cache, 'bin', 'mdir-ime-monitor-v4.exe'));
   assert.equal(await ensureHelperBinary(cache), binary);
   const run = promisify(execFile)(binary, ['free'], { windowsHide: true, timeout: 2000 });
   run.child.stdin.end();

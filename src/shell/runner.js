@@ -39,31 +39,39 @@ async function protectFromSigint(run) {
   }
 }
 
-function waitForKey(stdin) {
-  if (stdin.destroyed || stdin.readableEnded) return Promise.resolve();
+async function waitForKey(stdin) {
+  if (stdin.destroyed || stdin.readableEnded) return;
   const wasFlowing = stdin.readableFlowing;
   const restoreRawMode = stdin.isTTY && !stdin.isRaw && typeof stdin.setRawMode === 'function';
 
-  return new Promise((resolve, reject) => {
-    const finish = error => {
-      stdin.removeListener('data', onData);
-      stdin.removeListener('end', finish);
-      stdin.removeListener('close', finish);
-      stdin.removeListener('error', finish);
-      if (!wasFlowing) stdin.pause();
-      if (restoreRawMode) stdin.setRawMode(false);
-      if (error) reject(error);
-      else resolve();
-    };
-    const onData = () => finish();
+  if (restoreRawMode) stdin.setRawMode(true);
+  try {
+    await new Promise((resolve, reject) => {
+      const finish = error => {
+        stdin.removeListener('data', onData);
+        stdin.removeListener('end', finish);
+        stdin.removeListener('close', finish);
+        stdin.removeListener('error', finish);
+        if (!wasFlowing) stdin.pause();
+        if (error) reject(error);
+        else resolve();
+      };
+      const onData = () => finish();
 
-    if (restoreRawMode) stdin.setRawMode(true);
-    stdin.once('data', onData);
-    stdin.once('end', finish);
-    stdin.once('close', finish);
-    stdin.once('error', finish);
-    stdin.resume();
-  });
+      stdin.once('data', onData);
+      stdin.once('end', finish);
+      stdin.once('close', finish);
+      stdin.once('error', finish);
+      stdin.resume();
+    });
+  } finally {
+    if (restoreRawMode) {
+      // Node stops the native stdin read on the next tick after pause(). On
+      // Windows, switching to cooked mode sooner can start a line read.
+      if (!wasFlowing) await new Promise(resolve => process.nextTick(resolve));
+      stdin.setRawMode(false);
+    }
+  }
 }
 
 export async function runShellCommand({

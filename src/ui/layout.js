@@ -124,14 +124,15 @@ export function padText(text, width) {
   return fitted.text + ' '.repeat(budget - fitted.width);
 }
 
-export function fileGrid(count, width, height, mode = 'auto', {verticalDivider = true} = {}) {
+export function fileGrid(count, width, height, mode = 'auto', {verticalDivider = true, autoRows = height} = {}) {
   count = cells(count);
   width = cells(width);
   const rows = cells(height);
   const gap = Number(verticalDivider);
   if (!width || !rows) return {height: rows, rows, columns: 0, widths: [], capacity: 0, pages: 0, gap};
 
-  const automatic = Math.min(Math.ceil(count / rows), Math.floor((width + gap) / (12 + gap)));
+  const refRows = Math.max(1, cells(autoRows) || rows);
+  const automatic = Math.min(Math.ceil(count / refRows), Math.floor((width + gap) / (12 + gap)));
   const requested = Number.isInteger(mode) && mode >= 1 && mode <= 6 ? mode : automatic;
   const columns = Math.max(1, Math.min(6, requested, Math.floor((width + gap) / (1 + gap))));
   const usable = width - gap * (columns - 1);
@@ -147,6 +148,13 @@ export function moveInGrid(key, index, count, grid) {
   if (key.home) return 0;
   if (key.end) return count - 1;
   if (!capacity) return index;
+
+  const start = pageStart(index, capacity);
+  const end = Math.min(count - 1, start + capacity - 1);
+  if (key.screenHome) return index !== start ? start : 0;
+  if (key.screenEnd) return index !== end ? end : count - 1;
+  if (key.screenPageUp) return index !== start ? start : Math.max(0, index - capacity);
+  if (key.screenPageDown) return index !== end ? end : Math.min(count - 1, index + capacity);
 
   const row = index % height;
   if (key.pageDown) return Math.min(count - 1, index + capacity);

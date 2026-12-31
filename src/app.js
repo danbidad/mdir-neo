@@ -12,18 +12,23 @@ import { DriveCache } from './core/drives.js';
 import { createImeMonitor } from './core/ime-status.js';
 import { detectEnvironment } from './core/env-detect.js';
 import { compileFileSpec, filterEntries, findNextMatch, findPrevMatch } from './core/filtering.js';
+import { createLink, updateSymlinkTarget } from './core/link-operations.js';
 import {
+  computeDirectorySize,
   expandDirectoryNode,
   expandEllipsisNode,
   filterSpatialRows,
   findBestNodeForPath,
   flattenSpatialMap,
+  insertDirectoryNode,
   jumpSearchMap,
   loadMcdCache,
   moveFirstChild,
   moveParent,
   moveSameDepth,
   refreshDepthFourChildren,
+  removeDirectoryNode,
+  renameDirectoryNode,
   saveMcdCache,
   scanSpatialMap,
 } from './core/mcd-map.js';
@@ -45,6 +50,7 @@ import { ScreenRenderer } from './renderer/screen-renderer.js';
 import { detectShell } from './shell/platform.js';
 import { openWithDefaultApp, runShellCommand } from './shell/runner.js';
 import { fileGrid, moveInGrid } from './ui/layout.js';
+import { formatByteSize, formatInteger } from './ui/number-format.js';
 import {
   renderCmdConfirmModal,
   renderConfirmModal,
@@ -55,6 +61,7 @@ import {
 } from './ui/modals/CommonModals.js';
 import { DirPickerController, renderDirPickerModal } from './ui/modals/DirPickerModal.js';
 import {
+  buildMcdPulldownCategories,
   buildPulldownCategories,
   createPulldownMenuState,
   handlePulldownMenuKey,
@@ -63,7 +70,7 @@ import {
 import { SftpConnectController, renderSftpConnectModal } from './ui/modals/SftpConnectModal.js';
 import { EditorController, renderEditorView } from './ui/views/EditorView.js';
 import { computeMainLayout, renderMainScreen } from './ui/views/MainScreenView.js';
-import { buildNcdLayout, computeMcdScrollPlan, renderMcdView } from './ui/views/McdSpatialView.js';
+import { buildNcdLayout, computeMcdScrollPlan, findMcdDiagonalTarget, findMcdPageTarget, renderMcdView } from './ui/views/McdSpatialView.js';
 import { renderSetupView, SetupController } from './ui/views/SetupView.js';
 import { renderViewerView } from './ui/views/ViewerView.js';
 import { ArchiveVfs } from './vfs/archive-vfs.js';
@@ -128,6 +135,7 @@ export class MdirApp {
     this.diskSpace = null;
     this.visibleEntries = [];
     this.dirCursorMemory = new Map();
+    this.dirColumnModes = new Map();
     this.imeMode = null;
     this.imeMonitor = null;
     this.terminalFocused = true;
@@ -483,7 +491,7 @@ export class MdirApp {
         visibleEntries: this.visibleEntries,
         cursor: this.ws.cursor,
         selection: this.ws.selection,
-        columnMode: this.config.columns || 'auto',
+        columnMode: this.getCurrentColumnMode(),
         sort: this.ws.sort,
         diskSpace: this.diskSpace,
         statusMessage: this.statusMessage,
@@ -808,6 +816,10 @@ export class MdirApp {
         }
         return;
       }
+      case 'link-menu':
+        this.openLinkMenu();
+        return;
+
       case 'next-match':
       case 'prev-match': {
         const backward = action.type === 'prev-match';
@@ -843,15 +855,25 @@ export class MdirApp {
       case 'page-up':
       case 'page-down':
       case 'home':
-      case 'end': {
+      case 'end':
+      case 'screen-page-up':
+      case 'screen-page-down':
+      case 'screen-home':
+      case 'screen-end': {
         const showCmd = Boolean(this.cmdline.focused || this.cmdline.hasContent);
-        const layout = computeMainLayout(this.renderer.width, this.renderer.height, {
-          cmdBarHeight: showCmd ? this.cmdline.visibleHeight() : 0,
+        const prompt = ws.location?.scheme === 'sftp' ? 'sftp$ ' : '$ ';
+        const cmdBarHeight = showCmd ? this.cmdline.visibleHeight(Math.min(3, Math.max(1, this.renderer.height - 8)), { width: this.renderer.width, prompt }) : 0;
+        const layout = computeMainLayout(this.renderer.width, this.renderer.height, { cmdBarHeight });
+        const baseLayout = cmdBarHeight > 0 ? computeMainLayout(this.renderer.width, this.renderer.height, { cmdBarHeight: 0 }) : layout;
+        const grid = fileGrid(entries.length, this.renderer.width, layout.gridHeight, this.getCurrentColumnMode(), {
+          verticalDivider: true,
+          autoRows: baseLayout.gridHeight,
         });
-        const grid = fileGrid(entries.length, this.renderer.width, layout.gridHeight, this.config.columns || 'auto');
         const keyMap = {
           up: 'upArrow', down: 'downArrow', left: 'leftArrow', right: 'rightArrow',
           'page-up': 'pageUp', 'page-down': 'pageDown', home: 'home', end: 'end',
+          'screen-page-up': 'screenPageUp', 'screen-page-down': 'screenPageDown',
+          'screen-home': 'screenHome', 'screen-end': 'screenEnd',
         };
         ws.cursor = moveInGrid({ [keyMap[action.type]]: true }, ws.cursor, entries.length, grid);
         return;
@@ -881,6 +903,10 @@ export class MdirApp {
         } else {
           this.setStatus('다음 폴더 기록이 없습니다.');
         }
+        return;
+
+      case 'start-dir':
+        await this.loadLocation(localLocation(this.startPath, this.platform), { recordHistory: true });
         return;
 
       case 'root':
@@ -974,6 +1000,10 @@ export class MdirApp {
         });
         return;
       }
+
+      case 'drive-menu':
+        await this.openDriveMenu();
+        return;
 
       case 'delete': {
         const items = this.getTargetEntries();
@@ -1111,9 +1141,13 @@ export class MdirApp {
         return;
 
       case 'columns-cycle': {
-        const nextCols = (this.config.columns + 1) % 7;
-        this.store.setConfig({ ...this.config, columns: nextCols });
-        this.setStatus(`목록 단수: ${nextCols === 0 ? 'auto' : `${nextCols}단`}`);
+        const currentCols = this.getRenderedColumnCount();
+        const nextCols = currentCols >= 6 ? 1 : currentCols + 1;
+        this.dirColumnModes.set(this.locationColumnKey(), {
+          columns: nextCols,
+          width: this.renderer.width,
+        });
+        this.setStatus(`목록 단수: ${nextCols}단 (현재 폴더 고정)`);
         return;
       }
 
@@ -1151,7 +1185,7 @@ export class MdirApp {
 
       case 'find':
         this.openInputModal({
-          title: '파일 찾기 (Shift+F / /)',
+          title: '파일 찾기 (Any+F / /)',
           prompt: '현재 폴더에서 찾을 파일명 패턴:',
           initialValue: this.lastFindPattern || '*',
           onConfirm: pattern => {
@@ -1182,13 +1216,14 @@ export class MdirApp {
           title: 'MDIR 단축키 도움말 (F1 / ?)',
           readOnly: true,
           items: [
-            { label: 'Shift+C / X / V : 복사 / 잘라내기 / 붙여넣기 (클립보드)' },
-            { label: 'F5 / Shift+M(F6) / Shift+D(F8) / Shift+R(F2) / Shift+K(F7) : 복사/이동/삭제/이름변경/폴더생성' },
-            { label: 'Shift+P(F3) 보기 · Shift+E(F4) 편집 · Shift+A 압축  F9 풀다운 메뉴 · Shift+I 속성' },
-            { label: 'Shift+T(F10) MCD 공간지도 · Shift+G 경로입력 · Shift+H 히스토리 · Shift+B(F11) 북마크' },
-            { label: '~ 홈 · Shift+1~7 북마크 작업공간 · Shift+9 압축전용 · Shift+0 SFTP전용 · Shift+N SFTP연결' },
-            { label: 'Tab 명령어모드 왕복 · , 파일명삽입 · Shift+J Job · Shift+Y mY menu · Shift+O 상세셋업' },
-            { label: 'Shift+S 정렬 · Shift+W 단수(auto/1~6) · Shift+Z 숨김토글 · Space/*/+/-/=/U 선택 · F12/Shift+Q 종료' },
+            { label: 'Any+C / X / V : 복사 / 잘라내기 / 붙여넣기 (클립보드)' },
+            { label: 'F5 / Any+M(F6) / F8(Del) / Any+R(F2) / Any+K(F7) : 복사/이동/삭제/이름변경/폴더생성 · Any+D 드라이브' },
+            { label: 'Any+P(F3) 보기 · Any+E(F4) 편집 · Any+A 압축  F9 풀다운 메뉴 · Any+I 속성' },
+            { label: 'Any+T(F10) MCD 공간지도 · Any+G 경로입력 · Any+H 히스토리 · Any+B(F11) 북마크' },
+            { label: '~ 홈 · Any+1~7 북마크 작업공간 · Any+9 압축전용 · Any+0 SFTP전용 · Any+N SFTP연결' },
+            { label: 'Tab 명령어모드 왕복 · , 파일명삽입 · Any+J Job · Any+Y mY menu · Any+O 상세셋업' },
+            { label: 'Any+S 정렬 · Any+W 단수(auto/1~6) · Any+Z 숨김토글 · Space/*/+/-/=/U 선택 · F12/Any+Q 종료' },
+            { label: 'Any+L 링크 만들기 / 수정 · [ / { 이전 검색 일치 · ] / } 다음 검색 일치' },
           ],
           cursor: 0,
         };
@@ -1812,7 +1847,7 @@ export class MdirApp {
     }
     const loc = this.ws.location;
     if (loc.scheme === 'archive') {
-      this.setStatus('압축 내부 파일은 보기(Shift+P)로 열람할 수 있습니다.');
+      this.setStatus('압축 내부 파일은 보기(Any+P)로 열람할 수 있습니다.');
       return;
     }
     if (loc.scheme === 'sftp') {
@@ -2000,10 +2035,244 @@ export class MdirApp {
     const mcd = this.mcdState;
     if (!mcd) return;
 
-    // Shift+Q immediately quits the entire program from MCD
-    if (resolveCommandLetter(ev) === 'q') {
+    // Shift+Q or F12 immediately quits the entire program from MCD
+    if (resolveCommandLetter(ev) === 'q' || ev.key === 'f12') {
       if (this.mcdOnly) this.mcdCancelled = true;
       await this.shutdown();
+      return;
+    }
+
+    const commonCmdLetter = resolveCommandLetter(ev);
+    const getActiveMcdPath = () => (mcd.stage === 'miller'
+      ? mcd.miller?.selectedPath ?? null
+      : (mcd.rows[mcd.cursor]?.node?.kind === 'ellipsis' ? null : mcd.rows[mcd.cursor]?.node?.path ?? null));
+
+    const refreshMcdTreeInPlace = focusPath => {
+      if (!mcd.mapData) return;
+      saveMcdCache(this.configPaths.cache, mcd.mapData).catch(() => {});
+      const ascii = this.renderer.asciiBorders;
+      mcd.allRows = flattenSpatialMap(mcd.mapData.tree, { ascii });
+      mcd.rows = filterSpatialRows(mcd.allRows, {
+        showHidden: mcd.showHidden,
+        collapsedPaths: this.config.mcdCollapsedPaths,
+        platform: this.platform,
+      });
+      this.mcdMemoryCache.set(`${mcd.rootPath.toLowerCase()}|${mcd.maxDepth}`, {
+        mapData: mcd.mapData,
+        rows: mcd.allRows,
+        ascii,
+      });
+      if (focusPath) {
+        const best = findBestNodeForPath(mcd.rows, focusPath, this.platform);
+        mcd.cursor = best.index;
+      }
+    };
+
+    // F1: MCD Help
+    if (ev.key === 'f1') {
+      this.modal = {
+        type: 'menu',
+        title: 'MCD 단축키 도움말 (F1)',
+        readOnly: true,
+        items: [
+          { label: 'F1 : 도움말 · F2 : 폴더 이름 변경' },
+          { label: 'F3 : 현재 폴더 크기 · Any+F3 : 하위 포함 전체 크기' },
+          { label: 'F4 / +/- : 하위 폴더 열기/접기 토글' },
+          { label: 'F5 : 폴더 복사 · F6 : 폴더 이동' },
+          { label: 'F7 / Ins / Any+K : 새 폴더 · F8 / Del : 폴더 삭제' },
+          { label: 'F9 : 풀다운 메뉴 · F10 / Esc : 취소' },
+          { label: 'F11 / Any+B : 북마크 · F12 / Any+Q : 종료' },
+          { label: 'Any+R : 디스크 재스캔 · Any+Z : 숨김/시스템 폴더 토글' },
+          { label: 'Any+D : 드라이브 선택 · Any+↑/→ : 대각선 이동 · Home/End/PgUp/PgDn' },
+        ],
+        cursor: 0,
+      };
+      return;
+    }
+
+    // F9: MCD Pulldown Menu (all MCD actions)
+    if (ev.key === 'f9') {
+      const curRow = mcd.stage === 'map' ? mcd.rows[mcd.cursor] : null;
+      const curNode = curRow?.node;
+      const activePath = getActiveMcdPath();
+      const categories = buildMcdPulldownCategories({
+        isRoot: !activePath || path.dirname(activePath) === activePath || curRow?.depth === 0,
+        isEllipsis: curNode?.kind === 'ellipsis',
+        isSftp: mcd.scheme === 'sftp',
+        showHidden: Boolean(mcd.showHidden),
+        isMiller: mcd.stage === 'miller',
+      });
+      const menuState = createPulldownMenuState(categories);
+      this.modal = {
+        ...menuState,
+        onDisabled: reason => {
+          mcd.statusMessage = reason || '현재 상태에서는 실행할 수 없습니다.';
+        },
+        onSelectAction: async action => {
+          const actionKeyMap = {
+            'mcd-open': { key: 'enter' },
+            'mcd-help': { key: 'f1' },
+            'mcd-rename': { key: 'f2' },
+            'mcd-size': { key: 'f3' },
+            'mcd-size-recursive': { key: 'f3', shift: true },
+            'mcd-toggle-expand': { key: 'f4' },
+            'mcd-expand': { key: '+' },
+            'mcd-collapse': { key: '-' },
+            'mcd-copy': { key: 'f5' },
+            'mcd-move': { key: 'f6' },
+            'mcd-mkdir': { key: 'f7' },
+            'mcd-delete': { key: 'f8' },
+            'mcd-cancel': { key: 'f10' },
+            'mcd-bookmark': { key: 'f11' },
+            'mcd-quit': { key: 'f12' },
+            'mcd-rescan': { key: 'r', shift: true },
+            'mcd-toggle-hidden': { key: 'z', shift: true },
+            'mcd-drive': { key: 'd', shift: true },
+            'mcd-home': { key: 'home' },
+            'mcd-end': { key: 'end' },
+            'mcd-pageup': { key: 'pageup' },
+            'mcd-pagedown': { key: 'pagedown' },
+            'mcd-diag-up': { key: 'up', shift: true },
+            'mcd-diag-right': { key: 'right', shift: true },
+          };
+          const synth = actionKeyMap[action?.type];
+          if (synth) await this.handleMcdKey(synth);
+        },
+      };
+      return;
+    }
+
+    // Any+D: Drive selection menu (common with File List)
+    if (commonCmdLetter === 'd') {
+      await this.openMcdDriveMenu(mcd);
+      return;
+    }
+
+    // F11 / Any+B: Bookmark menu inside MCD
+    if (ev.key === 'f11' || commonCmdLetter === 'b') {
+      this.openBookmarksMenu({
+        caller: 'mcd',
+        onSelect: async targetPath => {
+          if (!targetPath) return;
+          if (mcd.scheme === 'local') {
+            const targetRoot = localLocation(targetPath, this.platform).rootId;
+            if (targetRoot.toLowerCase() !== mcd.rootPath?.toLowerCase()) {
+              await this.openMcd({ caller: mcd.caller, onSelect: mcd.onSelect, startPath: targetPath });
+            } else {
+              const best = findBestNodeForPath(mcd.rows, targetPath, this.platform);
+              mcd.stage = 'map';
+              mcd.cursor = best.index;
+              mcd.deepSourcePath = best.isDeeper ? targetPath : null;
+            }
+          }
+          this.requestRender();
+        },
+      });
+      return;
+    }
+
+    // F3 (direct files size) / Any+F3 (recursive total size including subdirectories)
+    if (ev.key === 'f3') {
+      const targetPath = getActiveMcdPath();
+      if (!targetPath) return;
+      if (mcd.scheme === 'sftp') {
+        mcd.statusMessage = 'SFTP 폴더 크기 계산은 지원되지 않습니다';
+        return;
+      }
+      const recursive = Boolean(ev.shift || ev.ctrl || ev.alt);
+      mcd.dirSizeText = recursive ? '전체 크기 계산 중...' : '크기 계산 중...';
+      mcd.statusMessage = '';
+      this.requestRender({ immediate: true });
+      const { bytes, files, dirs } = await computeDirectorySize(targetPath, { recursive });
+      mcd.dirSizeText = recursive
+        ? `전체 ${formatByteSize(bytes)} (${formatInteger(files)}파일/${formatInteger(dirs)}폴더)`
+        : `${formatByteSize(bytes)} (${formatInteger(files)}파일)`;
+      this.requestRender();
+      return;
+    }
+
+    // F2: Rename folder in MCD
+    if (ev.key === 'f2') {
+      const targetPath = getActiveMcdPath();
+      if (!targetPath || path.dirname(targetPath) === targetPath) {
+        mcd.statusMessage = '루트 폴더는 이름을 바꿀 수 없습니다';
+        return;
+      }
+      if (mcd.scheme === 'sftp') {
+        mcd.statusMessage = 'SFTP에서는 파일 목록에서 이름을 변경해 주세요';
+        return;
+      }
+      const oldName = path.basename(targetPath);
+      const parentDir = path.dirname(targetPath);
+      this.openInputModal({
+        title: 'MCD 폴더 이름 변경',
+        prompt: `새 폴더 이름 (${oldName}):`,
+        initialValue: oldName,
+        onConfirm: async rawName => {
+          const newName = rawName?.trim();
+          if (!newName || newName === oldName) return;
+          try {
+            const newPath = path.join(parentDir, newName);
+            await fs.rename(targetPath, newPath);
+            if (mcd.stage === 'miller' && mcd.miller) {
+              await mcd.miller.init(newPath);
+            }
+            renameDirectoryNode(mcd.mapData, targetPath, newName, { platform: this.platform });
+            refreshMcdTreeInPlace(newPath);
+            mcd.statusMessage = `이름 변경 완료: ${newName}`;
+          } catch (err) {
+            mcd.statusMessage = `이름 변경 실패: ${err.message}`;
+          }
+          this.requestRender();
+        },
+      });
+      return;
+    }
+
+    // F5 (Copy) / F6 (Move) folder in MCD
+    if (ev.key === 'f5' || ev.key === 'f6') {
+      const isMove = ev.key === 'f6';
+      const targetPath = getActiveMcdPath();
+      if (!targetPath || path.dirname(targetPath) === targetPath) {
+        mcd.statusMessage = isMove ? '루트 폴더는 이동할 수 없습니다' : '루트 폴더는 복사할 수 없습니다';
+        return;
+      }
+      if (mcd.scheme === 'sftp') {
+        mcd.statusMessage = `SFTP에서는 파일 목록에서 ${isMove ? '이동' : '복사'}해 주세요`;
+        return;
+      }
+      const folderName = path.basename(targetPath);
+      const parentDir = path.dirname(targetPath);
+      this.openDirPicker({
+        mode: isMove ? 'move' : 'copy',
+        title: `MCD 폴더 ${isMove ? '이동' : '복사'} 대상 경로 (${folderName})`,
+        initialPath: parentDir,
+        onConfirm: async destStr => {
+          if (!destStr) return;
+          const result = await this.runTransfer(
+            [{ kind: 'directory', name: folderName, path: targetPath }],
+            destStr,
+            { move: isMove, sourceLocation: localLocation(parentDir, this.platform) },
+          );
+          if (result?.status === 'completed' || result?.status === 'partial') {
+            const destPath = path.resolve(destStr);
+            const newPath = path.join(destPath, folderName);
+            if (isMove) {
+              removeDirectoryNode(mcd.mapData, targetPath, { platform: this.platform });
+            }
+            const destRoot = localLocation(destPath, this.platform).rootId;
+            if (mcd.mapData && destRoot.toLowerCase() === mcd.rootPath?.toLowerCase()) {
+              insertDirectoryNode(mcd.mapData, destPath, folderName, { platform: this.platform });
+            }
+            refreshMcdTreeInPlace(isMove ? (destRoot.toLowerCase() === mcd.rootPath?.toLowerCase() ? newPath : parentDir) : targetPath);
+            if (mcd.stage === 'miller' && mcd.miller) {
+              await mcd.miller.init(isMove ? parentDir : targetPath);
+            }
+            mcd.statusMessage = `폴더 ${isMove ? '이동' : '복사'} 완료: ${folderName}`;
+          }
+          this.requestRender();
+        },
+      });
       return;
     }
 
@@ -2048,10 +2317,85 @@ export class MdirApp {
       }
       if (ev.key === 'up') { mcd.miller.moveUp(); return; }
       if (ev.key === 'down') { mcd.miller.moveDown(); return; }
+      if (ev.key === 'home') { mcd.miller.moveHome(); return; }
+      if (ev.key === 'end') { mcd.miller.moveEnd(); return; }
+      if (ev.key === 'pageup') {
+        const bodyH = Math.max(1, this.renderer.height - 3);
+        mcd.miller.movePageUp(bodyH);
+        return;
+      }
+      if (ev.key === 'pagedown') {
+        const bodyH = Math.max(1, this.renderer.height - 3);
+        mcd.miller.movePageDown(bodyH);
+        return;
+      }
       if (ev.key === 'right') { await mcd.miller.enterChild(); return; }
       if (ev.key === 'left') {
         const res = mcd.miller.leaveParent();
         if (res.exitToMap && mcd.scheme === 'local') mcd.stage = 'map';
+        return;
+      }
+      if (ev.key === 'f7' || ev.key === 'insert' || resolveCommandLetter(ev) === 'k') {
+        const parentPath = mcd.miller.selectedPath;
+        if (!parentPath) return;
+        if (mcd.scheme === 'sftp') {
+          mcd.statusMessage = 'SFTP에서는 파일 목록에서 생성해 주세요';
+          return;
+        }
+        this.openInputModal({
+          title: 'MCD 새 폴더 만들기',
+          prompt: `${parentPath} 아래 폴더 이름:`,
+          initialValue: '',
+          onConfirm: async rawName => {
+            const name = rawName?.trim();
+            if (!name) return;
+            try {
+              const targetPath = path.join(parentPath, name);
+              await fs.mkdir(targetPath);
+              await mcd.miller.init(targetPath);
+              mcd.statusMessage = `폴더 생성 완료: ${name}`;
+            } catch (err) {
+              mcd.statusMessage = `생성 실패: ${err.message}`;
+            }
+            this.requestRender();
+          },
+        });
+        return;
+      }
+      if (ev.key === 'f8' || ev.key === 'delete') {
+        const targetPath = mcd.miller.selectedPath;
+        if (!targetPath || path.dirname(targetPath) === targetPath) {
+          mcd.statusMessage = '루트 폴더는 삭제할 수 없습니다';
+          return;
+        }
+        if (mcd.scheme === 'sftp') {
+          mcd.statusMessage = 'SFTP에서는 파일 목록에서 삭제해 주세요';
+          return;
+        }
+        const entries = await fs.readdir(targetPath).catch(() => null);
+        const nonEmpty = Array.isArray(entries) && entries.length > 0;
+        this.modal = {
+          type: 'confirm',
+          title: 'MCD 폴더 삭제 확인',
+          lines: [
+            targetPath,
+            nonEmpty ? '하위 항목이 모두 영구 삭제됩니다. 삭제할까요?' : '빈 폴더를 삭제할까요?',
+          ],
+          buttons: ['삭제', '취소'],
+          focus: 1,
+          onSelect: async idx => {
+            if (idx !== 0) return;
+            try {
+              await fs.rm(targetPath, { recursive: true, force: false });
+              const parentDir = path.dirname(targetPath);
+              await mcd.miller.init(parentDir);
+              mcd.statusMessage = `폴더 삭제 완료: ${path.basename(targetPath)}`;
+            } catch (err) {
+              mcd.statusMessage = `삭제 실패: ${err.message}`;
+            }
+            this.requestRender();
+          },
+        };
         return;
       }
       if (isJumpSearchChar(ev, { searchActive: mcd.searchBuffer.length > 0 })) {
@@ -2181,10 +2525,70 @@ export class MdirApp {
       }
     };
 
+    const getMcdViewport = () => {
+      const width = this.renderer.width;
+      const height = this.renderer.height;
+      const compact = width < 50 || height < 15;
+      const bodyHeight = Math.max(1, height - 1 - (compact ? 1 : 2));
+      const layout = buildNcdLayout(mcd.rows, width, mcd.maxDepth ?? 3);
+      return {
+        layout,
+        viewport: {
+          scrollTop: mcd.scrollTop ?? 0,
+          height: bodyHeight,
+          scrollX: mcd.scrollX ?? 0,
+          width,
+        },
+      };
+    };
+
+    if (ev.key === 'home') {
+      mcd.searchBuffer = '';
+      mcd.searchOriginCursor = null;
+      mcd.statusMessage = '';
+      mcd.dirSizeText = '';
+      await moveMcdCursorTo(0);
+      return;
+    }
+    if (ev.key === 'end') {
+      mcd.searchBuffer = '';
+      mcd.searchOriginCursor = null;
+      mcd.statusMessage = '';
+      mcd.dirSizeText = '';
+      await moveMcdCursorTo(Math.max(0, mcd.rows.length - 1));
+      return;
+    }
+    if (ev.key === 'pageup' || ev.key === 'pagedown') {
+      mcd.searchBuffer = '';
+      mcd.searchOriginCursor = null;
+      mcd.statusMessage = '';
+      mcd.dirSizeText = '';
+      const { layout, viewport } = getMcdViewport();
+      const target = findMcdPageTarget(
+        mcd.rows,
+        mcd.cursor,
+        layout,
+        viewport.height,
+        ev.key === 'pageup' ? -1 : 1,
+      );
+      await moveMcdCursorTo(target);
+      return;
+    }
+
     if (ev.key === 'up') {
       mcd.searchBuffer = '';
       mcd.searchOriginCursor = null;
       mcd.statusMessage = '';
+      if (this.platform === 'win32' && mcd.scheme === 'local' && (mcd.rows[mcd.cursor]?.depth ?? -1) === 0) {
+        await this.openMcdDriveMenu(mcd);
+        return;
+      }
+      if (ev.shift || ev.ctrl || ev.alt) {
+        const { layout, viewport } = getMcdViewport();
+        const target = findMcdDiagonalTarget(mcd.rows, mcd.cursor, layout, viewport, 'up');
+        await moveMcdCursorTo(target >= 0 ? target : moveSameDepth(mcd.rows, mcd.cursor, -1));
+        return;
+      }
       await moveMcdCursorTo(moveSameDepth(mcd.rows, mcd.cursor, -1));
       return;
     }
@@ -2212,12 +2616,17 @@ export class MdirApp {
         }
         return;
       }
+      if (this.platform === 'win32' && mcd.scheme === 'local' && (mcd.rows[mcd.cursor]?.depth ?? -1) === 0) {
+        await this.openMcdDriveMenu(mcd);
+        return;
+      }
       await moveMcdCursorTo(moveParent(mcd.rows, mcd.cursor));
       return;
     }
     if (ev.key === 'right') {
       mcd.searchBuffer = '';
       mcd.searchOriginCursor = null;
+      const hasMod = Boolean(ev.shift || ev.ctrl || ev.alt);
       const res = moveFirstChild(mcd.rows, mcd.cursor, mcd.maxDepth);
       if (res.enterMiller && res.node) {
         mcd.manualScrollX = false;
@@ -2225,8 +2634,15 @@ export class MdirApp {
       } else if (res.index !== mcd.cursor) {
         await moveMcdCursorTo(res.index);
       } else {
+        const { layout, viewport } = getMcdViewport();
+        if (hasMod) {
+          const target = findMcdDiagonalTarget(mcd.rows, mcd.cursor, layout, viewport, 'right');
+          if (target >= 0) {
+            await moveMcdCursorTo(target);
+            return;
+          }
+        }
         // Current branch ended: if the spatial map extends further right, pan viewport right keeping cursor fixed.
-        const layout = buildNcdLayout(mcd.rows, this.renderer.width, mcd.maxDepth ?? 3);
         const maxScrollX = Math.max(0, (layout.totalWidth ?? this.renderer.width) - this.renderer.width);
         const curScrollX = Math.max(0, Math.min(mcd.scrollX ?? 0, maxScrollX));
         if (curScrollX < maxScrollX) {
@@ -2239,7 +2655,7 @@ export class MdirApp {
       return;
     }
 
-    if (ev.key === '-' && !mcd.searchBuffer) {
+    const collapseCurrentDir = () => {
       const curRow = mcd.rows[mcd.cursor];
       const curNode = curRow?.node;
       if (!curNode || curNode.kind === 'ellipsis') return;
@@ -2265,10 +2681,9 @@ export class MdirApp {
       const best = findBestNodeForPath(mcd.rows, curNode.path, this.platform);
       mcd.cursor = best.index;
       mcd.statusMessage = '하위 폴더 접음';
-      return;
-    }
+    };
 
-    if (ev.key === '+' && !mcd.searchBuffer) {
+    const expandCurrentDir = async () => {
       const curRow = mcd.rows[mcd.cursor];
       const curNode = curRow?.node;
       if (!curNode) return;
@@ -2301,6 +2716,32 @@ export class MdirApp {
       } else {
         mcd.statusMessage = '하위 폴더 펼침';
       }
+    };
+
+    if (ev.key === 'f4') {
+      const curRow = mcd.rows[mcd.cursor];
+      const curNode = curRow?.node;
+      if (!curNode) return;
+      if (curNode.kind === 'ellipsis') {
+        await expandInlineAt(curNode.path, { isEllipsis: true });
+        return;
+      }
+      const hasVisibleChild = mcd.rows.some(r => r.parentIndex === mcd.cursor);
+      if (hasVisibleChild) {
+        collapseCurrentDir();
+      } else {
+        await expandCurrentDir();
+      }
+      return;
+    }
+
+    if (ev.key === '-' && !mcd.searchBuffer) {
+      collapseCurrentDir();
+      return;
+    }
+
+    if (ev.key === '+' && !mcd.searchBuffer) {
+      await expandCurrentDir();
       return;
     }
 
@@ -2321,7 +2762,7 @@ export class MdirApp {
       mcd.statusMessage = mcd.showHidden ? '숨김/시스템 폴더 표시' : '숨김/시스템 폴더 숨김';
       return;
     }
-    if (cmdLetter === 'u') {
+    if (cmdLetter === 'r') {
       // Manual rescan
       mcd.scanning = true;
       this.requestRender({ immediate: true });
@@ -2353,17 +2794,99 @@ export class MdirApp {
       if (idx >= 0) await moveMcdCursorTo(idx);
       return;
     }
-    if (cmdLetter === 'k' || ev.key === 'f7') {
-      const parentPath = mcd.rows[mcd.cursor]?.node.path;
-      if (!parentPath) return;
+    if (ev.key === 'f8' || ev.key === 'delete') {
+      const curRow = mcd.rows[mcd.cursor];
+      const curNode = curRow?.node;
+      if (!curNode || curNode.kind === 'ellipsis') return;
+      const targetPath = curNode.path;
+      if (curRow.depth === 0 || path.dirname(targetPath) === targetPath) {
+        mcd.statusMessage = '루트 폴더는 삭제할 수 없습니다';
+        return;
+      }
+      const entries = await fs.readdir(targetPath).catch(() => null);
+      const nonEmpty = Array.isArray(entries) && entries.length > 0;
+      const prevCursor = mcd.cursor;
+      const siblingRow = mcd.rows.find((r, i) => i > prevCursor && r.parentIndex === curRow.parentIndex && r.node.kind !== 'ellipsis')
+        ?? [...mcd.rows.slice(0, prevCursor)].reverse().find(r => r.parentIndex === curRow.parentIndex && r.node.kind !== 'ellipsis');
+      const fallbackPath = siblingRow?.node.path ?? mcd.rows[curRow.parentIndex]?.node.path ?? mcd.rootPath;
+
+      this.modal = {
+        type: 'confirm',
+        title: 'MCD 폴더 삭제 확인',
+        lines: [
+          targetPath,
+          nonEmpty ? '하위 항목이 모두 영구 삭제됩니다. 삭제할까요?' : '빈 폴더를 삭제할까요?',
+        ],
+        buttons: ['삭제', '취소'],
+        focus: 1,
+        onSelect: async idx => {
+          if (idx !== 0) return;
+          try {
+            await fs.rm(targetPath, { recursive: true, force: false });
+            if (mcd.mapData) {
+              removeDirectoryNode(mcd.mapData, targetPath, { platform: this.platform });
+              saveMcdCache(this.configPaths.cache, mcd.mapData).catch(() => {});
+              const ascii = this.renderer.asciiBorders;
+              mcd.allRows = flattenSpatialMap(mcd.mapData.tree, { ascii });
+              mcd.rows = filterSpatialRows(mcd.allRows, {
+                showHidden: mcd.showHidden,
+                collapsedPaths: this.config.mcdCollapsedPaths,
+                platform: this.platform,
+              });
+              this.mcdMemoryCache.set(`${mcd.rootPath.toLowerCase()}|${mcd.maxDepth}`, {
+                mapData: mcd.mapData,
+                rows: mcd.allRows,
+                ascii,
+              });
+              const best = findBestNodeForPath(mcd.rows, fallbackPath, this.platform);
+              mcd.cursor = best.index;
+            }
+            mcd.statusMessage = `폴더 삭제 완료: ${curNode.name}`;
+          } catch (err) {
+            mcd.statusMessage = `삭제 실패: ${err.message}`;
+          }
+          this.requestRender();
+        },
+      };
+      return;
+    }
+    if (cmdLetter === 'k' || ev.key === 'f7' || ev.key === 'insert') {
+      const curNode = mcd.rows[mcd.cursor]?.node;
+      if (!curNode || curNode.kind === 'ellipsis') return;
+      const parentPath = curNode.path;
       this.openInputModal({
         title: 'MCD 새 폴더 만들기',
         prompt: `${parentPath} 아래 폴더 이름:`,
         initialValue: '',
-        onConfirm: async name => {
+        onConfirm: async rawName => {
+          const name = rawName?.trim();
           if (!name) return;
-          await fs.mkdir(path.join(parentPath, name));
-          await this.openMcd({ caller: mcd.caller, onSelect: mcd.onSelect, startPath: path.join(parentPath, name) });
+          try {
+            const targetPath = path.join(parentPath, name);
+            await fs.mkdir(targetPath);
+            if (mcd.mapData) {
+              insertDirectoryNode(mcd.mapData, parentPath, name, { platform: this.platform });
+              saveMcdCache(this.configPaths.cache, mcd.mapData).catch(() => {});
+              const ascii = this.renderer.asciiBorders;
+              mcd.allRows = flattenSpatialMap(mcd.mapData.tree, { ascii });
+              mcd.rows = filterSpatialRows(mcd.allRows, {
+                showHidden: mcd.showHidden,
+                collapsedPaths: this.config.mcdCollapsedPaths,
+                platform: this.platform,
+              });
+              this.mcdMemoryCache.set(`${mcd.rootPath.toLowerCase()}|${mcd.maxDepth}`, {
+                mapData: mcd.mapData,
+                rows: mcd.allRows,
+                ascii,
+              });
+              const best = findBestNodeForPath(mcd.rows, targetPath, this.platform);
+              mcd.cursor = best.index;
+            }
+            mcd.statusMessage = `폴더 생성 완료: ${name}`;
+          } catch (err) {
+            mcd.statusMessage = `생성 실패: ${err.message}`;
+          }
+          this.requestRender();
         },
       });
       return;
@@ -2382,6 +2905,63 @@ export class MdirApp {
       mcd.searchBuffer = Array.from(mcd.searchBuffer).slice(0, -1).join('');
       if (!mcd.searchBuffer) mcd.searchOriginCursor = null;
     }
+  }
+
+  async openDriveMenu({ title = '드라이브 선택 (Any+D)', currentLetter = '', onSelectDrive = null } = {}) {
+    let drives = this.driveCache.cached.filter(d => d.ready !== false);
+    if (!drives.length && this.platform === 'win32') {
+      await this.driveCache.refresh().catch(() => {});
+      drives = this.driveCache.cached.filter(d => d.ready !== false);
+    }
+    if (!drives.length) {
+      if (this.screen === 'mcd' && this.mcdState) {
+        this.mcdState.statusMessage = '선택할 수 있는 드라이브가 없습니다';
+      } else {
+        this.setStatus('선택할 수 있는 드라이브가 없습니다');
+      }
+      return;
+    }
+    const cur = (currentLetter || (this.ws.location.scheme === 'local' ? this.ws.location.path?.[0] : '') || '').toUpperCase();
+    const initialCursor = Math.max(0, drives.findIndex(d => d.letter.toUpperCase() === cur));
+    this.modal = {
+      type: 'menu',
+      title,
+      items: drives.map(drv => ({
+        hotkey: drv.letter.toUpperCase(),
+        label: drv.label ? `${drv.letter}:\\  [${drv.label}]` : `${drv.letter}:\\`,
+        detail: drv.totalBytes > 0
+          ? `${formatByteSize(drv.freeBytes)} free / ${formatByteSize(drv.totalBytes)}`
+          : '',
+        drive: drv,
+      })),
+      cursor: initialCursor,
+      onSelect: async item => {
+        const drv = item?.drive;
+        if (!drv) return;
+        const lastPath = this.store.getDriveLastPath(drv.letter);
+        const startPath = (lastPath && lastPath[0]?.toUpperCase() === drv.letter.toUpperCase())
+          ? lastPath
+          : drv.path;
+        if (onSelectDrive) {
+          await onSelectDrive(drv, startPath, cur);
+          return;
+        }
+        await this.loadLocation(localLocation(startPath, this.platform));
+      },
+    };
+    this.requestRender();
+  }
+
+  async openMcdDriveMenu(mcd) {
+    const curLetter = (mcd.rootPath?.[0] || '').toUpperCase();
+    await this.openDriveMenu({
+      title: '드라이브 선택 (MCD)',
+      currentLetter: curLetter,
+      onSelectDrive: async (drv, startPath, cur) => {
+        if (drv.letter.toUpperCase() === cur) return;
+        await this.openMcd({ caller: mcd.caller, onSelect: mcd.onSelect, startPath });
+      },
+    });
   }
 
   async finishMcdSelection(chosenPath) {
@@ -2455,6 +3035,129 @@ export class MdirApp {
     };
   }
 
+  openLinkMenu() {
+    const { location, cursor } = this.ws;
+    if (location?.scheme === 'archive') {
+      this.setStatus('압축 파일 내부에서는 링크를 만들 수 없습니다.');
+      return;
+    }
+    if (location?.scheme === 'sftp') {
+      this.setStatus('SFTP 원격 경로에서는 아직 링크 기능을 지원하지 않습니다.');
+      return;
+    }
+
+    const cur = this.visibleEntries[cursor];
+    const currentDir = location.path;
+    const platform = this.platform;
+    const windows = platform === 'win32';
+    const paths = windows ? path.win32 : path.posix;
+    const items = [];
+    const add = (label, run) => items.push({ hotkey: String(items.length + 1), label, run });
+    const fail = err => this.setStatus(`링크 작업 실패: ${err.message}`);
+    const localPath = value => {
+      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
+        throw new Error('로컬 파일시스템 경로를 입력해야 합니다.');
+      }
+      return paths.resolve(currentDir, value);
+    };
+    const askName = ({ type, directory, targetPath, initialValue }) => {
+      this.openInputModal({
+        title: '새 링크 만들기',
+        prompt: '링크 이름:',
+        initialValue,
+        onConfirm: async name => {
+          if (!name) return;
+          try {
+            if (name === '.' || name === '..' || paths.basename(name) !== name || name.includes('\0')
+                || (windows && (/[<>:"|?*]/.test(name) || /[. ]$/.test(name)))) {
+              throw new Error('링크 이름에 사용할 수 없는 경로 또는 문자가 포함되어 있습니다.');
+            }
+            const linkPath = paths.join(directory, name);
+            if (type === 'junction' && !(await fs.stat(targetPath)).isDirectory()) {
+              throw new Error('정션의 대상은 폴더여야 합니다.');
+            }
+            await createLink({ type, linkPath, targetPath, platform });
+            if (this.#sameEntryPath(directory, currentDir)) {
+              await this.loadLocation(location, { selectPath: linkPath });
+            }
+            this.setStatus(`링크 생성 완료: ${linkPath}`);
+          } catch (err) {
+            fail(err);
+          }
+        },
+      });
+    };
+    const pickFolder = (title, onConfirm) => this.openDirPicker({
+      title,
+      initialPath: currentDir,
+      onConfirm: value => {
+        if (!value) return;
+        try {
+          onConfirm(localPath(value));
+        } catch (err) {
+          fail(err);
+        }
+      },
+    });
+    const linkToCursor = type => pickFolder('링크 생성 위치 선택', directory => {
+      askName({
+        type, directory, targetPath: cur.path,
+        initialValue: this.#sameEntryPath(directory, currentDir) ? `${cur.name}.link` : cur.name,
+      });
+    });
+    const linkToPath = (type, prompt) => this.openInputModal({
+      title: '링크 대상 입력',
+      prompt,
+      onConfirm: value => {
+        if (!value) return;
+        try {
+          const resolved = localPath(value);
+          askName({
+            type, directory: currentDir, targetPath: type === 'hardlink' ? resolved : value,
+            initialValue: paths.basename(value),
+          });
+        } catch (err) {
+          fail(err);
+        }
+      },
+    });
+
+    if (cur?.kind === 'symlink') {
+      add(`링크 대상 수정 (현재: ${cur.linkTarget ?? '알 수 없음'})`, () => this.openInputModal({
+        title: '링크 대상 수정',
+        prompt: '새 대상 경로:',
+        initialValue: cur.linkTarget ?? '',
+        onConfirm: async newTarget => {
+          if (!newTarget || newTarget === cur.linkTarget) return;
+          try {
+            await updateSymlinkTarget({ linkPath: cur.path, newTarget, platform });
+            await this.loadLocation(location, { selectPath: cur.path });
+            this.setStatus(`링크 대상 수정 완료: ${cur.path}`);
+          } catch (err) {
+            fail(err);
+          }
+        },
+      }));
+    }
+    if (selectable(cur)) {
+      add('현재 항목의 심볼릭 링크 만들기 (위치 선택...)', () => linkToCursor('symlink'));
+      if (windows && (cur.kind === 'directory' || cur.linkTargetKind === 'directory')) {
+        add('현재 폴더의 정션(Junction) 만들기 (위치 선택...)', () => linkToCursor('junction'));
+      }
+      if (cur.kind === 'file') {
+        add('현재 파일의 하드링크 만들기 (위치 선택...)', () => linkToCursor('hardlink'));
+      }
+    }
+    add('현재 폴더에 새 심볼릭 링크 만들기', () => linkToPath('symlink', '대상 경로:'));
+    if (windows) {
+      add('현재 폴더에 새 정션(Junction) 만들기', () => pickFolder('정션 대상 폴더 선택', targetPath => {
+        askName({ type: 'junction', directory: currentDir, targetPath, initialValue: paths.basename(targetPath) });
+      }));
+    }
+    add('현재 폴더에 새 하드링크 만들기', () => linkToPath('hardlink', '대상 파일 경로:'));
+    this.modal = { type: 'menu', title: '링크 메뉴 (Any+L)', items, cursor: 0, onSelect: item => item.run() };
+  }
+
   openSortMenu() {
     const modes = [
       { hotkey: '1', label: '이름순 (name)', mode: 'name' },
@@ -2466,7 +3169,7 @@ export class MdirApp {
     ];
     this.modal = {
       type: 'menu',
-      title: '정렬 기준 선택 (Shift+S)',
+      title: '정렬 기준 선택 (Any+S)',
       items: modes,
       cursor: 0,
       onSelect: item => {
@@ -2477,9 +3180,35 @@ export class MdirApp {
     };
   }
 
+  locationColumnKey(loc = this.ws?.location) {
+    if (!loc) return '';
+    const normPath = (loc.scheme === 'local' && this.platform === 'win32')
+      ? (loc.path || '').toLowerCase().replace(/\\+$/, '') || (loc.path || '').toLowerCase()
+      : (loc.path || '').replace(/\/+$/, '') || '/';
+    return `${loc.scheme}|${loc.rootId || ''}|${normPath}`;
+  }
+
+  getCurrentColumnMode() {
+    const entry = this.dirColumnModes?.get(this.locationColumnKey());
+    if (!entry) return 'auto';
+    if (Math.abs(entry.width - (this.renderer?.width ?? 0)) > 2) {
+      return 'auto';
+    }
+    return entry.columns;
+  }
+
+  getRenderedColumnCount() {
+    const mode = this.getCurrentColumnMode();
+    if (typeof mode === 'number' && mode >= 1 && mode <= 6) return mode;
+    const baseLayout = computeMainLayout(this.renderer.width, this.renderer.height, { cmdBarHeight: 0 });
+    const grid = fileGrid(this.visibleEntries.length, this.renderer.width, baseLayout.gridHeight, 'auto', { verticalDivider: true });
+    return grid.columns;
+  }
+
   openPulldownMenu() {
     const ws = this.ws;
     const cursorEntry = this.visibleEntries[ws.cursor];
+    const colMode = this.getCurrentColumnMode();
     const categories = buildPulldownCategories({
       hasTarget: this.getTargetEntries().length > 0,
       hasSelectableCursor: Boolean(selectable(cursorEntry)),
@@ -2487,7 +3216,7 @@ export class MdirApp {
       hasClipboard: Boolean(this.workspaces.clipboard?.items?.length),
       hasSearchBuffer: Boolean(this.searchBuffer),
       showHidden: this.config.showHidden,
-      columns: this.config.columns,
+      columns: colMode === 'auto' ? 0 : colMode,
       scheme: ws.location.scheme,
     });
     this.modal = createPulldownMenuState(categories);
@@ -2506,7 +3235,7 @@ export class MdirApp {
 
     this.modal = {
       type: 'menu',
-      title: '압축 / 해제 메뉴 (Shift+A)',
+      title: '압축 / 해제 메뉴 (Any+A)',
       items,
       cursor: 0,
       onSelect: async item => {
@@ -2581,7 +3310,7 @@ export class MdirApp {
     });
     this.modal = {
       type: 'menu',
-      title: '북마크 작업공간 (Shift+B / F11)',
+      title: '북마크 작업공간 (Any+B / F11)',
       items,
       cursor: 0,
       onSelect: async item => {
@@ -2606,7 +3335,7 @@ export class MdirApp {
     const dialect = this.ws.location.scheme === 'sftp' ? 'posix' : this.shell.dialect;
     this.modal = {
       type: 'menu',
-      title: `Job 메뉴 (${target}) · Shift+J`,
+      title: `Job 메뉴 (${target}) · Any+J`,
       items: jobs.map((j, i) => ({ hotkey: String(i + 1), label: j.name, detail: j.template, job: j })),
       cursor: 0,
       onSelect: item => {
@@ -2633,7 +3362,7 @@ export class MdirApp {
     }
     this.modal = {
       type: 'menu',
-      title: 'mY menu · 전역 명령 템플릿 (Shift+Y)',
+      title: 'mY menu · 전역 명령 템플릿 (Any+Y)',
       items: entries.map((m, i) => ({ hotkey: String(i + 1), label: m.name, detail: m.template, entry: m })),
       cursor: 0,
       onSelect: item => {
@@ -2688,7 +3417,7 @@ export class MdirApp {
     }
 
     // Suspend alt screen & raw input for full native terminal experience (Spec 6 R6 / D6)
-    this.input?.pause();
+    await this.input?.suspend();
     this.renderer.leaveAltScreen();
     try {
       await runShellCommand({
@@ -2783,10 +3512,12 @@ export class MdirApp {
       if (res.type === 'close' || res.type === 'select') this.modal = null;
       if (res.type === 'select') {
         if (res.item.disabled) {
-          this.setStatus(res.item.disabledReason || '현재 상태에서는 실행할 수 없습니다.');
+          if (m.onDisabled) m.onDisabled(res.item.disabledReason);
+          else this.setStatus(res.item.disabledReason || '현재 상태에서는 실행할 수 없습니다.');
           return;
         }
-        await this.executeFileListAction(res.item.action);
+        if (m.onSelectAction) await m.onSelectAction(res.item.action);
+        else await this.executeFileListAction(res.item.action);
       }
       return;
     }
@@ -2943,7 +3674,7 @@ export class MdirApp {
         m.abortController?.abort();
         return;
       }
-      if ((ev.key === 'escape' || ev.key === 'q' || outCmd === 'q') && !m.running) {
+      if ((ev.key === 'escape' || ev.key === 'q' || outCmd === 'q' || ev.key === 'f12') && !m.running) {
         this.modal = null;
         return;
       }

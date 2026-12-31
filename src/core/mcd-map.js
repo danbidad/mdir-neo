@@ -318,6 +318,171 @@ export async function expandDirectoryNode(mapData, dirPath, {
 }
 
 /**
+ * Remove a deleted directory node from `mapData.tree` in-place so MCD updates
+ * immediately without rescanning the entire drive.
+ */
+export function removeDirectoryNode(mapData, targetPath, { platform = process.platform } = {}) {
+  if (!mapData?.tree || !targetPath) return { removed: false, parentPath: null };
+  const targetKey = normKey(targetPath, platform);
+  if (normKey(mapData.tree.path, platform) === targetKey) {
+    return { removed: false, parentPath: null };
+  }
+  const stack = [mapData.tree];
+  while (stack.length > 0) {
+    const parent = stack.pop();
+    if (!parent?.children?.length) continue;
+    const idx = parent.children.findIndex(child => child.kind !== 'ellipsis' && normKey(child.path, platform) === targetKey);
+    if (idx >= 0) {
+      parent.children.splice(idx, 1);
+      parent.hasSubdirs = parent.children.length > 0;
+      return { removed: true, parentPath: parent.path };
+    }
+    for (const child of parent.children) {
+      if (child.kind !== 'ellipsis') stack.push(child);
+    }
+  }
+  return { removed: false, parentPath: null };
+}
+
+/**
+ * Insert a newly created subdirectory node into `mapData.tree` in-place
+ * (keeping alphabetical order before any trailing '...' ellipsis node) so MCD
+ * updates immediately without rescanning the entire drive.
+ */
+export function insertDirectoryNode(mapData, parentPath, childName, { platform = process.platform } = {}) {
+  if (!mapData?.tree || !parentPath || !childName) return { inserted: false, childPath: null };
+  const joinForPlatform = platform === 'win32' ? path.win32.join : path.posix.join;
+  const targetKey = normKey(parentPath, platform);
+  const stack = [mapData.tree];
+  while (stack.length > 0) {
+    const parent = stack.pop();
+    if (!parent) continue;
+    if (normKey(parent.path, platform) === targetKey) {
+      const childPath = joinForPlatform(parent.path, childName);
+      const childKey = normKey(childPath, platform);
+      if (!Array.isArray(parent.children)) parent.children = [];
+      const existing = parent.children.find(c => c.kind !== 'ellipsis' && normKey(c.path, platform) === childKey);
+      if (existing) {
+        parent.hasSubdirs = true;
+        return { inserted: true, childPath: existing.path };
+      }
+      const newNode = {
+        name: childName,
+        path: childPath,
+        depth: (parent.depth ?? 0) + 1,
+        hasSubdirs: false,
+        children: [],
+      };
+      const ellipsisIdx = parent.children.findIndex(c => c.kind === 'ellipsis');
+      const realKids = ellipsisIdx >= 0 ? parent.children.slice(0, ellipsisIdx) : [...parent.children];
+      realKids.push(newNode);
+      realKids.sort((a, b) => collator.compare(a.name, b.name));
+      parent.children = ellipsisIdx >= 0 ? [...realKids, parent.children[ellipsisIdx]] : realKids;
+      parent.hasSubdirs = true;
+      return { inserted: true, childPath };
+    }
+    if (parent.children?.length) {
+      for (const child of parent.children) {
+        if (child.kind !== 'ellipsis') stack.push(child);
+      }
+    }
+  }
+  return { inserted: false, childPath: null };
+}
+
+/**
+ * Rename a directory node inside `mapData.tree` in-place, updating descendant paths
+ * and keeping sibling alphabetical order before any trailing '...' ellipsis node.
+ */
+export function renameDirectoryNode(mapData, oldPath, newName, { platform = process.platform } = {}) {
+  if (!mapData?.tree || !oldPath || !newName) return { renamed: false, newPath: null };
+  const joinForPlatform = platform === 'win32' ? path.win32.join : path.posix.join;
+  const sepForPlatform = platform === 'win32' ? '\\' : '/';
+  const targetKey = normKey(oldPath, platform);
+  if (normKey(mapData.tree.path, platform) === targetKey) {
+    return { renamed: false, newPath: null };
+  }
+  const rewriteSubtreePaths = (node, oldPrefix, newPrefix) => {
+    const stack = [node];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (!cur) continue;
+      if (cur.path === oldPrefix) {
+        cur.path = newPrefix;
+      } else if (cur.path?.startsWith(oldPrefix + sepForPlatform) || cur.path?.startsWith(oldPrefix + '/')) {
+        cur.path = newPrefix + cur.path.slice(oldPrefix.length);
+      }
+      if (cur.children?.length) {
+        for (const ch of cur.children) stack.push(ch);
+      }
+    }
+  };
+  const stack = [mapData.tree];
+  while (stack.length > 0) {
+    const parent = stack.pop();
+    if (!parent?.children?.length) continue;
+    const idx = parent.children.findIndex(c => c.kind !== 'ellipsis' && normKey(c.path, platform) === targetKey);
+    if (idx >= 0) {
+      const node = parent.children[idx];
+      const prevPath = node.path;
+      const newPath = joinForPlatform(parent.path, newName);
+      node.name = newName;
+      rewriteSubtreePaths(node, prevPath, newPath);
+      const ellipsisIdx = parent.children.findIndex(c => c.kind === 'ellipsis');
+      const realKids = ellipsisIdx >= 0 ? parent.children.slice(0, ellipsisIdx) : [...parent.children];
+      realKids.sort((a, b) => collator.compare(a.name, b.name));
+      parent.children = ellipsisIdx >= 0 ? [...realKids, parent.children[ellipsisIdx]] : realKids;
+      return { renamed: true, newPath };
+    }
+    for (const child of parent.children) {
+      if (child.kind !== 'ellipsis') stack.push(child);
+    }
+  }
+  return { renamed: false, newPath: null };
+}
+
+/**
+ * Compute directory size (direct files only when `recursive: false`,
+ * or including all subdirectories when `recursive: true`, skipping symlinks).
+ */
+export async function computeDirectorySize(dirPath, { recursive = false, signal } = {}) {
+  let bytes = 0;
+  let files = 0;
+  let dirs = 0;
+  const stack = [dirPath];
+  while (stack.length > 0) {
+    if (signal?.aborted) break;
+    const curDir = stack.pop();
+    let entries;
+    try {
+      entries = await fs.readdir(curDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (signal?.aborted) break;
+      if (ent.isSymbolicLink()) continue;
+      const full = path.join(curDir, ent.name);
+      if (ent.isDirectory()) {
+        if (recursive) {
+          dirs++;
+          stack.push(full);
+        }
+      } else if (ent.isFile()) {
+        try {
+          const st = await fs.lstat(full);
+          bytes += st.size;
+          files++;
+        } catch {
+          // ignore unreadable files
+        }
+      }
+    }
+  }
+  return { bytes, files, dirs };
+}
+
+/**
  * Expand a collapsed '...' or '....' ellipsis node inline inside `mapData.tree`
  * by reading its parent directory and attaching all remaining child folders.
  */
