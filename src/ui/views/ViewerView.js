@@ -1,11 +1,12 @@
+import { formatVideoDuration } from '../../core/media-preview.js';
 import { detectLanguage, tokenizeLine } from '../../core/syntax.js';
-import { fitMiddle, fitText } from '../layout.js';
+import { displayWidth, fitMiddle, fitText } from '../layout.js';
 import { formatByteSize } from '../number-format.js';
 
 /**
- * Direct ANSI renderer for Text/HEX chunked viewer, Image viewer, and PDF viewer.
+ * Direct ANSI renderer for Text/HEX chunked viewer, Image/Animation viewer, Video preview, and PDF viewer.
  */
-export function renderViewerView(buffer, state, theme, { noColor = false } = {}) {
+export function renderViewerView(buffer, state, theme, { noColor = false, useGraphic = true } = {}) {
   const { width, height } = buffer;
   const compact = width < 50 || height < 15;
   const bgStyle = { fg: theme.viewerFg, bg: theme.viewerBg };
@@ -15,15 +16,31 @@ export function renderViewerView(buffer, state, theme, { noColor = false } = {})
   const headerStyle = { fg: theme.headerFg, bg: theme.headerBg, bold: true };
   buffer.fillRect(0, 0, width, 1, headerStyle);
 
-  const kind = state.kind ?? 'text'; // 'text' | 'hex' | 'image' | 'pdf'
+  const kind = state.kind ?? 'text'; // 'text' | 'hex' | 'image' | 'video' | 'pdf'
   const fileName = state.name ?? '';
   let badge = '[VIEW]';
   let metaRight = '';
 
   if (kind === 'image') {
-    const m = state.imagePreview?.meta;
+    const p = state.imagePreview;
+    const m = p?.meta;
     badge = '';
-    metaRight = m ? `${m.format} ${m.width}x${m.height} · ${formatByteSize(m.size)}` : '';
+    if (m) {
+      const animTag = p?.animated && p.frames?.length > 1
+        ? ` · ${state.playing === false ? '일시정지 ' : ''}${(state.frameIndex ?? 0) + 1}/${p.frames.length}`
+        : '';
+      metaRight = `${m.format} ${m.width}x${m.height} · ${formatByteSize(m.size)}${animTag}`;
+    }
+  } else if (kind === 'video') {
+    const m = state.videoMeta;
+    badge = '';
+    const idx = state.frameIndex ?? 0;
+    const total = state.timestamps?.length ?? 0;
+    const ts = state.timestamps?.[idx] ?? 0;
+    const dims = m?.width && m?.height ? ` ${m.width}x${m.height}` : '';
+    const durPart = m?.duration > 0 ? ` · ${formatVideoDuration(ts)}/${formatVideoDuration(m.duration)}` : '';
+    const stepPart = total > 1 ? ` · ${state.playing === false ? '일시정지 ' : ''}${idx + 1}/${total}` : '';
+    metaRight = m ? `${m.codec || m.format}${dims}${durPart}${stepPart}` : '';
   } else if (kind === 'pdf') {
     badge = `[PDF · ${state.pdf?.modeLabel ?? 'Text'}]`;
     metaRight = state.pdf ? `${state.pdf.page}/${state.pdf.totalPages}쪽` : '';
@@ -34,36 +51,47 @@ export function renderViewerView(buffer, state, theme, { noColor = false } = {})
   }
 
   const headPrefix = badge ? ` ${badge} ` : ' ';
-  const maxNameWidth = Math.max(10, width - headPrefix.length - metaRight.length - (metaRight ? 3 : 1));
+  const metaRightW = displayWidth(metaRight);
+  const maxNameWidth = Math.max(10, width - displayWidth(headPrefix) - metaRightW - (metaRight ? 3 : 1));
   const headLeft = `${headPrefix}${fitMiddle(fileName, maxNameWidth).text}`;
   buffer.drawText(0, 0, headLeft, headerStyle, width);
-  if (metaRight && width > metaRight.length + 4) {
-    buffer.drawText(width - metaRight.length - 1, 0, metaRight, { fg: theme.headerHighlight, bg: theme.headerBg, bold: true }, metaRight.length + 1);
+  if (metaRight && width > metaRightW + 4) {
+    buffer.drawText(width - metaRightW - 1, 0, metaRight, { fg: theme.headerHighlight, bg: theme.headerBg, bold: true }, metaRightW + 1);
   }
 
-  const footerRows = (kind === 'image' || compact) ? 1 : 2;
+  const isVisualMedia = kind === 'image' || kind === 'video';
+  const footerRows = (isVisualMedia || compact) ? 1 : 2;
   const bodyTop = 1;
   const bodyHeight = Math.max(1, height - 1 - footerRows);
 
-  if (kind === 'image') {
-    const preview = state.imagePreview;
+  if (isVisualMedia) {
+    const preview = kind === 'video' ? state.currentFrame : state.imagePreview;
+    const activeFrame = (kind === 'image' && preview?.animated && preview.frames?.length)
+      ? (preview.frames[state.frameIndex ?? 0] ?? preview.frames[0])
+      : preview;
     state.imageLayout = null;
-    if (preview?.cells?.length) {
-      const cellRows = preview.cells.length;
-      const cols = preview.cols ?? preview.cells[0]?.length ?? 0;
+    if (activeFrame?.graphicSequence && useGraphic) {
+      const cellRows = Math.min(bodyHeight, preview.graphicRows ?? preview.cellRows ?? activeFrame.cells?.length ?? 0);
+      const cols = Math.min(width, preview.graphicCols ?? preview.cols ?? activeFrame.cells?.[0]?.length ?? 0);
+      const startY = bodyTop + Math.max(0, Math.floor((bodyHeight - cellRows) / 2));
+      const startX = Math.max(0, Math.floor((width - cols) / 2));
+      state.imageLayout = { startX, startY, cols, cellRows };
+    } else if (activeFrame?.cells?.length) {
+      const cellRows = activeFrame.cells.length;
+      const cols = preview.cols ?? activeFrame.cells[0]?.length ?? 0;
       const startY = bodyTop + Math.max(0, Math.floor((bodyHeight - cellRows) / 2));
       const startX = Math.max(0, Math.floor((width - cols) / 2));
       state.imageLayout = { startX, startY, cols, cellRows };
       for (let r = 0; r < cellRows && startY + r < bodyTop + bodyHeight; r++) {
-        const row = preview.cells[r];
+        const row = activeFrame.cells[r];
         for (let c = 0; c < row.length && startX + c < width; c++) {
           const cell = row[c];
           buffer.setCell(startX + c, startY + r, '▀', 1, { fg: cell.fg, bg: cell.bg });
         }
       }
-    } else if (preview?.error) {
+    } else if (preview?.error || state.videoError) {
       const msgY = bodyTop + Math.floor(bodyHeight / 2);
-      const msg = fitText(preview.error, Math.max(10, width - 4)).text;
+      const msg = fitText(preview?.error || state.videoError, Math.max(10, width - 4)).text;
       const msgX = Math.max(1, Math.floor((width - msg.length) / 2));
       buffer.drawText(msgX, msgY, msg, { fg: theme.statusFg, bg: theme.viewerBg }, width - msgX);
     }
@@ -111,11 +139,17 @@ export function renderViewerView(buffer, state, theme, { noColor = false } = {})
   }
 
   // Footer
-  if (kind === 'image') {
+  if (isVisualMedia) {
     const hintY = height - 1;
     const hintStyle = { fg: theme.footerFg, bg: theme.footerBg };
     buffer.fillRect(0, hintY, width, 1, hintStyle);
-    const hint = state.statusMessage ? ` ${state.statusMessage}` : ' Esc/Q 닫기';
+    let defaultHint = ' Esc/Q 닫기';
+    if (kind === 'video') {
+      defaultHint = ' ←→ 구간 탐색  Space 자동넘김(1초)  Esc/Q 닫기';
+    } else if (state.imagePreview?.animated && state.imagePreview.frames?.length > 1) {
+      defaultHint = ' Space 재생/일시정지  ←→ 프레임 이동  Esc/Q 닫기';
+    }
+    const hint = state.statusMessage ? ` ${state.statusMessage}` : defaultHint;
     buffer.drawText(0, hintY, fitText(hint, width).text, hintStyle, width);
   } else {
     const statusY = height - footerRows;

@@ -22,9 +22,10 @@ function isWordBoundary(prevSeg, currSeg) {
  * Prefers meaningful boundaries (spaces, '-', '_', '.', '(', camelCase/PascalCase),
  * avoids leaving tiny orphan prefixes, and ellipsizes only the final line if needed.
  */
-export function wrapLabelLines(text, maxWidth, maxLines = 1) {
+export function wrapLabelLines(text, maxWidth, maxLines = 1, continuationIndent = 0) {
   const budget = Math.max(1, Math.floor(maxWidth));
   const limit = Math.max(1, Math.floor(maxLines));
+  const indent = Math.max(0, Math.min(budget - 1, Math.floor(continuationIndent)));
   const source = String(text ?? '');
   if (!source) return [''];
   if (limit === 1 || stringWidth(source) <= budget) {
@@ -37,13 +38,14 @@ export function wrapLabelLines(text, maxWidth, maxLines = 1) {
     if (w > 0) tokens.push({ segment, w });
   }
 
-  const minBreakFill = Math.max(3, Math.floor(budget * 0.35));
   const lines = [];
   let start = 0;
   while (start < tokens.length && lines.length < limit) {
+    const lineBudget = lines.length > 0 ? Math.max(1, budget - indent) : budget;
+    const minBreakFill = Math.max(3, Math.floor(lineBudget * 0.35));
     if (lines.length === limit - 1) {
       const rest = tokens.slice(start).map(t => t.segment).join('');
-      lines.push(fitText(rest, budget).text);
+      lines.push(fitText(rest, lineBudget).text);
       break;
     }
 
@@ -54,7 +56,7 @@ export function wrapLabelLines(text, maxWidth, maxLines = 1) {
     let anyBreak = -1;
     while (end < tokens.length) {
       const tk = tokens[end];
-      if (used + tk.w > budget) break;
+      if (used + tk.w > lineBudget) break;
       used += tk.w;
       end++;
       if (end < tokens.length && used >= minBreakFill) {
@@ -141,6 +143,17 @@ export function renderMcdView(buffer, state, theme, { ascii = false, noColor = f
     if (hx >= width) break;
     hx += buffer.drawText(hx, 0, text, style, width - hx);
   }
+  const hiddenLabel = state.showHidden ? '+숨김' : '-숨김';
+  const badgeW = stringWidth(hiddenLabel);
+  const badgeX = width - badgeW;
+  if (badgeX > hx) {
+    const hiddenBadgeStyle = {
+      fg: theme.hidden ?? 'blackBright',
+      bg: mcdHeadBg,
+      bold: false,
+    };
+    buffer.drawText(badgeX, 0, hiddenLabel, hiddenBadgeStyle, badgeW);
+  }
 
   const footerRows = compact ? 1 : 2;
   const bodyTop = 1;
@@ -173,9 +186,8 @@ export function renderMcdView(buffer, state, theme, { ascii = false, noColor = f
     ? ` (깊은 경로: ${fitMiddle(state.deepSourcePath, Math.max(10, width - 35)).text} · → 칼럼)`
     : '';
   const sizeInfo = state.dirSizeText ? ` · ${state.dirSizeText}` : '';
-  const hiddenBadge = state.showHidden ? ' [숨김포함]' : '';
   const statusNote = state.statusMessage ? ` · ${state.statusMessage}` : '';
-  const suffixInfo = `${sizeInfo}${hiddenBadge}${ellipsisHint}${deepHint}${statusNote}`;
+  const suffixInfo = `${sizeInfo}${ellipsisHint}${deepHint}${statusNote}`;
   const pathBudget = Math.max(10, width - searchWidth - stringWidth(suffixInfo) - 2);
   const statusLine = ` ${fitMiddle(activePath, pathBudget).text}${suffixInfo}`;
   buffer.drawText(0, statusY, statusLine, statusStyle, Math.max(0, width - searchWidth));
@@ -474,10 +486,11 @@ export function buildNcdLayout(rows, width, maxDepth = 3) {
 }
 
 function getWrappedLines(layout, rawName, colW, maxLines) {
-  const key = `${colW}\0${maxLines}\0${rawName}`;
+  const contIndent = colW > 1 ? 1 : 0;
+  const key = `${colW}\0${maxLines}\0${contIndent}\0${rawName}`;
   let lines = layout.wrapCache.get(key);
   if (!lines) {
-    lines = wrapLabelLines(rawName, colW, maxLines);
+    lines = wrapLabelLines(rawName, colW, maxLines, contIndent);
     if (layout.wrapCache.size > 4000) layout.wrapCache.clear();
     layout.wrapCache.set(key, lines);
   }
@@ -806,6 +819,9 @@ function renderNcdSpatialMap(buffer, state, theme, { top, height, width, ascii =
         if (docY < effectiveTop || docY > viewBottom) continue;
         const screenY = top + (docY - effectiveTop);
         const lineText = lines[li];
+        const indent = li > 0 && colW > 1 ? 1 : 0;
+        const drawX = sx + indent;
+        const drawW = Math.max(1, colW - indent);
 
         if (isCursor) {
           const curStyle = {
@@ -816,7 +832,7 @@ function renderNcdSpatialMap(buffer, state, theme, { top, height, width, ascii =
             inverse: Boolean(noColor),
           };
           buffer.fillRect(sx, screenY, colW, 1, curStyle);
-          buffer.drawText(sx, screenY, lineText, curStyle, colW);
+          buffer.drawText(drawX, screenY, lineText, curStyle, drawW);
         } else {
           const fg = isEllipsis
             ? theme.mcdStatus
@@ -826,10 +842,13 @@ function renderNcdSpatialMap(buffer, state, theme, { top, height, width, ascii =
             bg: theme.mcdBg,
             bold: isEllipsis || isAncestor || (fg !== 'black' && fg !== 'white'),
           };
-          const used = buffer.drawText(sx, screenY, lineText, style, colW);
+          if (indent > 0) {
+            buffer.fillRect(sx, screenY, indent, 1, { fg: theme.mcdDir, bg: theme.mcdBg });
+          }
+          const used = buffer.drawText(drawX, screenY, lineText, style, drawW);
           // On the first row only, keep the outgoing horizontal bridge touching the parent label.
-          if ((li > 0 || !hasChildren) && used < colW) {
-            buffer.fillRect(sx + used, screenY, colW - used, 1, { fg: theme.mcdDir, bg: theme.mcdBg });
+          if ((li > 0 || !hasChildren) && indent + used < colW) {
+            buffer.fillRect(drawX + used, screenY, colW - indent - used, 1, { fg: theme.mcdDir, bg: theme.mcdBg });
           }
         }
       }

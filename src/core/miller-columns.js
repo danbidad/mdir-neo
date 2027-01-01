@@ -6,6 +6,7 @@ export class MillerColumnsState {
   #listDirs;
   #basePath;
   #searchBuffer = '';
+  #searchOriginCursor = -1;
 
   constructor({ basePath, listDirs }) {
     this.#basePath = basePath;
@@ -29,11 +30,12 @@ export class MillerColumnsState {
 
   clearSearch() {
     this.#searchBuffer = '';
+    this.#searchOriginCursor = -1;
   }
 
   async init(targetPath = this.#basePath, { separator = '/' } = {}) {
     this.#columns = [];
-    this.#searchBuffer = '';
+    this.clearSearch();
     await this.#pushColumn(this.#basePath);
 
     // If targetPath is deeper than basePath, walk down to select it
@@ -70,49 +72,49 @@ export class MillerColumnsState {
   }
 
   moveUp() {
-    this.#searchBuffer = '';
+    this.clearSearch();
     const col = this.activeColumn;
     if (!col || !col.entries.length) return;
     col.cursor = Math.max(0, col.cursor - 1);
   }
 
   moveDown() {
-    this.#searchBuffer = '';
+    this.clearSearch();
     const col = this.activeColumn;
     if (!col || !col.entries.length) return;
     col.cursor = Math.min(col.entries.length - 1, col.cursor + 1);
   }
 
   moveHome() {
-    this.#searchBuffer = '';
+    this.clearSearch();
     const col = this.activeColumn;
     if (!col || !col.entries.length) return;
     col.cursor = 0;
   }
 
   moveEnd() {
-    this.#searchBuffer = '';
+    this.clearSearch();
     const col = this.activeColumn;
     if (!col || !col.entries.length) return;
     col.cursor = col.entries.length - 1;
   }
 
   movePageUp(step = 10) {
-    this.#searchBuffer = '';
+    this.clearSearch();
     const col = this.activeColumn;
     if (!col || !col.entries.length) return;
     col.cursor = Math.max(0, col.cursor - Math.max(1, step));
   }
 
   movePageDown(step = 10) {
-    this.#searchBuffer = '';
+    this.clearSearch();
     const col = this.activeColumn;
     if (!col || !col.entries.length) return;
     col.cursor = Math.min(col.entries.length - 1, col.cursor + Math.max(1, step));
   }
 
   async enterChild() {
-    this.#searchBuffer = '';
+    this.clearSearch();
     const col = this.activeColumn;
     if (!col || !col.entries.length) return false;
     const item = col.entries[col.cursor];
@@ -122,7 +124,7 @@ export class MillerColumnsState {
   }
 
   leaveParent() {
-    this.#searchBuffer = '';
+    this.clearSearch();
     if (this.#columns.length <= 1) {
       return { exitToMap: true };
     }
@@ -133,33 +135,50 @@ export class MillerColumnsState {
   jumpSearch(char) {
     const col = this.activeColumn;
     if (!col || !col.entries.length) return -1;
+    if (!this.#searchBuffer) {
+      this.#searchOriginCursor = col.cursor;
+    }
     this.#searchBuffer += char;
-    return this.#applySearch(col, -1);
+    return this.#applySearch(col, this.#searchOriginCursor);
   }
 
   backspaceSearch() {
     const col = this.activeColumn;
     if (!this.#searchBuffer) return;
     this.#searchBuffer = Array.from(this.#searchBuffer).slice(0, -1).join('');
-    if (this.#searchBuffer && col) this.#applySearch(col, -1);
+    if (!this.#searchBuffer) {
+      this.#searchOriginCursor = -1;
+    } else if (col) {
+      this.#applySearch(col, this.#searchOriginCursor);
+    }
   }
 
   nextMatch() {
     const col = this.activeColumn;
     if (!this.#searchBuffer || !col) return -1;
-    return this.#applySearch(col, col.cursor);
+    return this.#applySearch(col, col.cursor, { direction: 1 });
   }
 
-  #applySearch(col, afterIndex) {
+  prevMatch() {
+    const col = this.activeColumn;
+    if (!this.#searchBuffer || !col) return -1;
+    return this.#applySearch(col, col.cursor, { direction: -1 });
+  }
+
+  #applySearch(col, afterIndex, { direction = 1 } = {}) {
     const q = this.#searchBuffer.normalize('NFC').toLowerCase();
     const n = col.entries.length;
-    const start = afterIndex >= 0 ? (afterIndex + 1) % n : 0;
+    if (!n) return -1;
+    const step = direction < 0 ? -1 : 1;
+    const start = afterIndex >= 0
+      ? ((afterIndex + step) % n + n) % n
+      : (step < 0 ? n - 1 : 0);
     for (let o = 0; o < n; o++) {
-      const i = (start + o) % n;
+      const i = ((start + o * step) % n + n) % n;
       if (col.entries[i].name.normalize('NFC').toLowerCase().startsWith(q)) { col.cursor = i; return i; }
     }
     for (let o = 0; o < n; o++) {
-      const i = (start + o) % n;
+      const i = ((start + o * step) % n + n) % n;
       if (col.entries[i].name.normalize('NFC').toLowerCase().includes(q)) { col.cursor = i; return i; }
     }
     return -1;

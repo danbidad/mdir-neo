@@ -53,10 +53,10 @@ export default Object.freeze({
   functionKeyNumBg: 'cyan',
   functionKeyNumFg: 'yellowBright',
   functionKeyLabelBg: 'cyan',
-  functionKeyLabelFg: 'whiteBright',
+  functionKeyLabelFg: 'black',
   functionKeyDividerFg: 'black',
-  // Modals / Popups (Mdir III 3.10 screenshot: cyan dialog, whiteBright border, whiteBright title bar with black fg)
-  modalBg: 'cyan',
+  // Modals / Popups (same magenta/white DOS style as intro modal: magenta dialog, whiteBright border, whiteBright title bar with black fg)
+  modalBg: 'magenta',
   modalFg: 'whiteBright',
   modalBorder: 'whiteBright',
   modalTitleBg: 'whiteBright',

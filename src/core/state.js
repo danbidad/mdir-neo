@@ -234,13 +234,16 @@ function toggleSelection(state) {
   return position({...state, selection}, state.cursor + 1);
 }
 
-function selectEntries(state, type, pattern) {
+function selectEntries(state, type, pattern, {includeDirs = true} = {}) {
   const selection = new Set(state.selection);
   const matches = type === 'invert-selection'
     ? () => true
     : compileFileSpec(pattern, {caseSensitive: state.filter.caseSensitive, dos: false});
   for (const entry of state.visibleEntries) {
-    if (!selectable(entry) || !matches(entry.name)) continue;
+    if (!selectable(entry)) continue;
+    const isDir = entry.kind === 'directory' || (entry.kind === 'symlink' && entry.linkTargetKind === 'directory');
+    if (!includeDirs && isDir) continue;
+    if (!matches(entry.name)) continue;
     if (type === 'deselect-pattern') selection.delete(entry.path);
     else if (type === 'select-pattern' || !selection.delete(entry.path)) selection.add(entry.path);
   }
@@ -454,14 +457,16 @@ export function reducer(state, action) {
       if (state.screen === 'search') return searchSelection(state, action);
       return {...state, selection: new Set()};
     case 'invert-selection':
-      return state.screen === 'search' ? searchSelection(state, action) : selectEntries(state, type);
+      return state.screen === 'search'
+        ? searchSelection(state, action)
+        : selectEntries(state, type, undefined, {includeDirs: action.includeDirs ?? true});
     case 'select-pattern':
     case 'deselect-pattern':
       if (action.pattern === undefined) return {...state, modal: 'input'};
       if (!action.pattern.trim()) return {...state, modal: 'none'};
       return state.screen === 'search'
         ? {...searchSelection(state, action), modal: 'none'}
-        : selectEntries(state, type, action.pattern);
+        : selectEntries(state, type, action.pattern, {includeDirs: action.includeDirs ?? true});
     case 'set-working-directory':
       return {...state, workLocation: action.location};
     case 'working-directory':

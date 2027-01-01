@@ -27,12 +27,12 @@ const FULL_CONTEXT = {
 };
 const ALL_ACTIONS = [
   'open', 'view', 'edit', 'copy', 'move', 'rename', 'mkdir', 'delete',
-  'clipboard-copy', 'clipboard-cut', 'clipboard-paste', 'attributes', 'insert-filename',
-  'toggle-selection', 'toggle-all', 'invert-selection', 'select-same-ext',
-  'select-pattern', 'deselect-pattern', 'find', 'next-match',
-  'parent', 'root', 'start-dir', 'dir-picker', 'drive-menu', 'history', 'mcd', 'bookmarks', 'sftp',
+  'clipboard-copy', 'clipboard-cut', 'clipboard-paste', 'attributes', 'insert-filename', 'cmdline-filename',
+  'toggle-selection', 'invert-selection',
+  'select-pattern', 'deselect-pattern', 'find', 'prev-match', 'next-match',
+  'parent', 'history-back', 'history-forward', 'root', 'start-dir', 'dir-picker', 'drive-menu', 'history', 'mcd', 'bookmarks', 'sftp',
   'sort-menu', 'columns-cycle', 'toggle-hidden', 'force-redraw',
-  'archive-menu', 'link-menu', 'toggle-cmdline', 'job-menu', 'my-menu', 'setup', 'help', 'quit',
+  'archive-menu', 'link-menu', 'toggle-cmdline', 'job-menu', 'setup', 'help', 'quit',
 ];
 
 function allItems(categories) {
@@ -62,9 +62,9 @@ test('F9 during active jump search opens pulldown without clearing the search te
   assert.equal('clearSearch' in res, false);
 });
 
-test('buildPulldownCategories returns 6 categories with all 45 implemented main actions', () => {
+test('buildPulldownCategories returns 6 categories with all 47 implemented main actions', () => {
   // Contract: the pulldown menu must expose every currently implemented main feature
-  // (user request: "현재 구현된 모든 기능을 다 넣어라") — 42 file-list actions plus 3
+  // including cmdline-filename, prev-match, history-back, history-forward — 44 file-list actions plus 3
   // workspace-slot entries (~ / 9 / 0), excluding separator rows.
   const categories = buildPulldownCategories(FULL_CONTEXT);
   assert.equal(categories.length, 6);
@@ -72,17 +72,26 @@ test('buildPulldownCategories returns 6 categories with all 45 implemented main 
   assert.deepEqual(categories.map(c => c.label), ['파일', '선택', '탐색', '보기', '도구', '시스템']);
 
   const items = allItems(categories);
-  assert.equal(items.length, 45);
+  assert.equal(items.length, 47);
   for (const actionType of ALL_ACTIONS) {
     assert.ok(findItem(categories, actionType), `missing action: ${actionType}`);
   }
+  const invertAll = items.find(item => item.id === 'invert-selection-all');
+  assert.ok(invertAll, 'missing invert-selection-all item');
+  assert.deepEqual(invertAll.action, { type: 'invert-selection', includeDirs: true });
+  assert.equal(invertAll.shortcut, '=');
+  assert.equal(items.some(item => item.id === 'toggle-all'), false);
   const slots = items.filter(item => item.action.type === 'workspace-slot').map(item => item.action.slot);
   assert.deepEqual([...slots].sort(), ['0', '9', '~']);
 
-  // Every entry is actionable: carries id, label, shortcut (empty allowed for menu-only items like force-redraw) and an action payload.
+  // Every entry is actionable and carries English title + Korean description for F1 item help.
   for (const item of items) {
     assert.equal(typeof item.id, 'string');
     assert.ok(item.label.length > 0);
+    assert.equal(typeof item.enTitle, 'string');
+    assert.ok(item.enTitle.length > 0, `missing enTitle: ${item.id}`);
+    assert.equal(typeof item.description, 'string');
+    assert.ok(item.description.length > 0, `missing description: ${item.id}`);
     assert.equal(typeof item.shortcut, 'string');
     if (item.id !== 'force-redraw') {
       assert.ok(item.shortcut.length > 0, `missing shortcut: ${item.id}`);
@@ -110,8 +119,8 @@ test('buildPulldownCategories disables context-dependent items with reasons', ()
   const disabledIds = [
     'view', 'edit', 'copy', 'move', 'rename', 'delete',
     'clipboard-copy', 'clipboard-cut', 'clipboard-paste',
-    'attributes', 'insert-filename',
-    'toggle-selection', 'select-same-ext', 'next-match',
+    'attributes', 'insert-filename', 'cmdline-filename',
+    'toggle-selection', 'prev-match', 'next-match',
   ];
   for (const id of disabledIds) {
     const item = findItem(categories, id);
@@ -120,18 +129,20 @@ test('buildPulldownCategories disables context-dependent items with reasons', ()
     assert.ok(item.disabledReason.length > 0, `${id} needs a disabledReason`);
   }
   // Context-free actions stay enabled regardless.
-  for (const id of ['open', 'mkdir', 'toggle-all', 'invert-selection', 'select-pattern',
+  for (const id of ['open', 'mkdir', 'invert-selection', 'select-pattern',
     'find', 'parent', 'root', 'start-dir', 'dir-picker', 'history', 'mcd', 'bookmarks', 'sftp',
     'sort-menu', 'columns-cycle', 'toggle-hidden', 'force-redraw',
-    'archive-menu', 'link-menu', 'toggle-cmdline', 'job-menu', 'my-menu', 'setup', 'help', 'quit']) {
+    'archive-menu', 'link-menu', 'toggle-cmdline', 'job-menu', 'setup', 'help', 'quit']) {
     assert.notEqual(findItem(categories, id).disabled, true, `${id} must stay enabled`);
   }
 });
 
-test('pulldown exposes link menu locally and keeps search navigation on brackets', () => {
+test('pulldown exposes link menu locally and uses brackets for search navigation and Tab for cmdline', () => {
   const categories = buildPulldownCategories(FULL_CONTEXT);
-  assert.equal(findItem(categories, 'link-menu').shortcut, 'Shift+L');
-  assert.equal(findItem(categories, 'next-match').shortcut, '] / }');
+  assert.equal(findItem(categories, 'link-menu').shortcut, 'Any+L');
+  assert.equal(findItem(categories, 'prev-match').shortcut, '[');
+  assert.equal(findItem(categories, 'next-match').shortcut, ']');
+  assert.equal(findItem(categories, 'toggle-cmdline').shortcut, 'Tab');
   for (const [scheme, reason] of [['archive', /압축/], ['sftp', /SFTP/]]) {
     const item = findItem(buildPulldownCategories({ ...FULL_CONTEXT, scheme }), 'link-menu');
     assert.equal(item.disabled, true);
@@ -219,7 +230,7 @@ test('handlePulldownMenuKey cycles categories with arrows/tab and jumps with dig
 
 test('handlePulldownMenuKey skips separators and wraps with up/down/home/end/page keys', () => {
   // Contract: vertical navigation visits only actionable rows (separators skipped),
-  // wraps at both ends, and page keys step by 5 actionable rows clamped to the ends.
+  // wraps at both ends, and Home/PgUp jump to the first row while End/PgDn jump to the last.
   const categories = buildPulldownCategories(FULL_CONTEXT);
   const state = createPulldownMenuState(categories); // 파일 category, itemIndex 0 ('open')
   const items = categories[0].items;
@@ -240,10 +251,10 @@ test('handlePulldownMenuKey skips separators and wraps with up/down/home/end/pag
 
   handlePulldownMenuKey(state, key('home'));
   handlePulldownMenuKey(state, key('pagedown'));
-  assert.equal(state.itemIndex, actionable[Math.min(5, actionable.length - 1)]);
+  assert.equal(state.itemIndex, actionable[actionable.length - 1]);
   handlePulldownMenuKey(state, key('pageup'));
   assert.equal(state.itemIndex, actionable[0]);
-  handlePulldownMenuKey(state, key('pageup')); // clamped at top
+  handlePulldownMenuKey(state, key('pageup')); // stays at top
   assert.equal(state.itemIndex, actionable[0]);
 
   // Walking down through the whole category never lands on a separator.
@@ -296,9 +307,12 @@ test('renderPulldownMenu draws the menu bar and the active category dropdown', (
   assert.match(lines[0], /1:파일/);
   assert.match(lines[0], /2:선택/);
   assert.match(lines[0], /6:시스템/);
-  // Active tab is highlighted with the selection style.
+  // Active tab is highlighted with the selection style; inactive bar and dropdown use function-key bar color (cyan), separate from popup modalBg (magenta).
   assert.equal(buf.getCell(0, 0).bg, theme.modalSelectionBg);
   assert.equal(buf.getCell(0, 0).fg, theme.modalSelectionFg);
+  assert.equal(buf.getCell(79, 0).bg, theme.functionKeyLabelBg);
+  assert.equal(buf.getCell(2, 1).bg, theme.functionKeyLabelBg);
+  assert.notEqual(buf.getCell(2, 1).bg, theme.modalBg);
 
   assert.match(lines[1], /┌/);
   assert.match(lines[2], /열기 \/ 실행/);
@@ -308,7 +322,7 @@ test('renderPulldownMenu draws the menu bar and the active category dropdown', (
 
   const flat = lines.join('\n');
   assert.match(flat, /이름 변경/);
-  assert.match(flat, /←→ 메뉴/);
+  assert.equal(flat.includes('←→ 메뉴'), false);
 });
 
 test('renderPulldownMenu follows category switches and marks disabled items as dimmed', () => {
@@ -363,7 +377,7 @@ test('renderPulldownMenu scrolls long categories so the cursor stays visible', (
   renderPulldownMenu(buf, state, theme, {});
   assert.ok(state.scrollOffset > 0);
   const lines = buf.toPlainLines();
-  assert.match(lines.join('\n'), /파일명 명령줄 삽입/);
+  assert.match(lines.join('\n'), /속성 \/ 정보 \(Info\)\.\.\./);
 });
 
 test('renderPulldownMenu supports ASCII border mode', () => {
@@ -378,4 +392,60 @@ test('renderPulldownMenu supports ASCII border mode', () => {
   assert.match(flat, /\+-+/);
   assert.equal(flat.includes('┌'), false);
   assert.match(flat, /열기 \/ 실행/);
+});
+
+test('handlePulldownMenuKey returns help for F1/? and highlights hotkey letters in menu', () => {
+  const theme = resolveTheme('mdir');
+  const categories = buildPulldownCategories(FULL_CONTEXT);
+  const state = createPulldownMenuState(categories);
+  state.itemIndex = itemIndexFor(categories, 0, 'rename');
+  const helpRes = handlePulldownMenuKey(state, key('f1'));
+  assert.equal(helpRes.type, 'help');
+  assert.equal(helpRes.item.id, 'rename');
+  assert.equal(helpRes.item.enTitle, 'Rename');
+  assert.equal(helpRes.item.hotkeyChar, 'R');
+  assert.ok(helpRes.item.description.length > 0);
+
+  const qRes = handlePulldownMenuKey(state, key('?'));
+  assert.equal(qRes.type, 'help');
+  assert.equal(qRes.item.id, 'rename');
+
+  // Highlighted hotkeyChar renders in red on the selected row and yellowBright on unselected rows.
+  const buf = new ScreenBuffer(80, 24);
+  renderPulldownMenu(buf, state, theme, {});
+  const lines = buf.toPlainLines();
+  const renameRow = lines.findIndex(line => line.includes('(Rename)'));
+  assert.ok(renameRow > 1);
+  let rCol = -1;
+  for (let x = 0; x < 80; x++) {
+    if (buf.getCell(x, renameRow).char === 'R' && buf.getCell(x + 1, renameRow).char === 'e') {
+      rCol = x;
+      break;
+    }
+  }
+  assert.ok(rCol > 0);
+  assert.equal(buf.getCell(rCol, renameRow).fg, 'red');
+  assert.equal(buf.getCell(rCol, renameRow).bold, true);
+
+  // Unselected item with hotkeyChar ('Make Dir' -> 'k') renders in yellowBright.
+  const mkdirRow = lines.findIndex(line => line.includes('(Make Dir)'));
+  assert.ok(mkdirRow > 1);
+  let kCol = -1;
+  for (let x = 0; x < 80; x++) {
+    if (buf.getCell(x, mkdirRow).char === 'k' && buf.getCell(x + 1, mkdirRow).char === 'e') {
+      kCol = x;
+      break;
+    }
+  }
+  assert.ok(kCol > 0);
+  assert.equal(buf.getCell(kCol, mkdirRow).fg, 'yellowBright');
+  assert.equal(buf.getCell(kCol, mkdirRow).bold, true);
+
+  // MCD pulldown items also carry enTitle and description.
+  const mcdItems = allItems(buildMcdPulldownCategories());
+  assert.ok(mcdItems.length > 0);
+  for (const item of mcdItems) {
+    assert.ok(item.enTitle && item.enTitle.length > 0, `missing MCD enTitle: ${item.id}`);
+    assert.ok(item.description && item.description.length > 0, `missing MCD description: ${item.id}`);
+  }
 });

@@ -336,3 +336,90 @@ test('passes Windows default opener paths as one literal value', async () => {
   child.emit('spawn');
   assert.deepEqual(await open, {ok: true});
 });
+
+test('pauseAfter drains stale buffered stdin and ignores terminal focus/report sequences until a real key', async () => {
+  const stdin = new PassThrough();
+  stdin.pause();
+  // Stale buffered input left in stdin before waitForKey starts.
+  stdin.write('stale');
+
+  const child = new EventEmitter();
+  let finished = false;
+  let promptShown;
+  const prompt = new Promise(resolve => { promptShown = resolve; });
+  const run = runShellCommand({
+    command: 'dir',
+    shell,
+    capture: false,
+    pauseAfter: true,
+    stdin,
+    stdout: {write: chunk => { if (chunk.includes('...')) promptShown(); }},
+    spawnImpl: () => child,
+  }).then(res => {
+    finished = true;
+    return res;
+  });
+
+  child.emit('close', 0, null);
+  await prompt;
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(finished, false, 'stale buffered data must not skip pauseAfter');
+
+  // Non-key terminal sequences (focus-in/out, CPR, DA, win32 key-up, Kitty key-release, split ESC) must not skip pauseAfter.
+  stdin.write('\x1b[I');
+  stdin.write('\x1b[O');
+  stdin.write('\x1b[12;1R');
+  stdin.write('\x1b[?61;1c');
+  stdin.write('\x1b[13;28;13;0;0;1_');
+  stdin.write('\x1b[13;1:3u');
+  stdin.write('\x1b');
+  stdin.write('[O');
+  await new Promise(resolve => setTimeout(resolve, 45));
+  assert.equal(finished, false, 'terminal focus/report/key-release/split sequences must not skip pauseAfter');
+
+  // Actual key press completes waitForKey.
+  stdin.write('\r');
+  const res = await run;
+  assert.equal(finished, true);
+  assert.equal(res.exitCode, 0);
+});
+
+test('pauseAfter on TTY drains async OS console input burst before arming for a fresh key', async () => {
+  const stdin = new PassThrough();
+  stdin.isTTY = true;
+  stdin.isRaw = false;
+  stdin.setRawMode = enabled => { stdin.isRaw = enabled; };
+
+  const child = new EventEmitter();
+  const shell = {executable: 'powershell.exe', dialect: 'powershell', commandArgs: c => ['-Command', c]};
+  let promptShown;
+  const prompt = new Promise(resolve => { promptShown = resolve; });
+  let finished = false;
+
+  const run = runShellCommand({
+    command: 'dir',
+    shell,
+    capture: false,
+    pauseAfter: true,
+    pauseDrainMs: 60,
+    stdin,
+    stdout: {write: chunk => { if (chunk.includes('...')) promptShown(); }},
+    spawnImpl: () => child,
+  }).then(res => {
+    finished = true;
+    return res;
+  });
+
+  child.emit('close', 0, null);
+  await prompt;
+  // Simulate Windows ConPTY flushing a stale keystroke asynchronously right after stdin.resume()
+  stdin.write('\r');
+  await new Promise(resolve => setTimeout(resolve, 90));
+  assert.equal(finished, false, 'async stale OS buffer burst during drain window must not skip pauseAfter');
+
+  // Fresh key after drain window completes waitForKey.
+  stdin.write(' ');
+  const res = await run;
+  assert.equal(finished, true);
+  assert.equal(res.exitCode, 0);
+});

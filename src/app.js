@@ -32,16 +32,24 @@ import {
   saveMcdCache,
   scanSpatialMap,
 } from './core/mcd-map.js';
-import { buildImagePreview, isImageFile, isPdfFile, loadPdfPage } from './core/media-preview.js';
+import {
+  buildImagePreview,
+  buildVideoPreviewSession,
+  decodeVideoFramePreview,
+  isImageFile,
+  isPdfFile,
+  isVideoFile,
+  loadPdfPage,
+} from './core/media-preview.js';
 import { MillerColumnsState } from './core/miller-columns.js';
 import { formatExecutablePrefill } from './core/shell-escape.js';
 import { sortEntries } from './core/sorting.js';
 import { loadSshConfigHosts } from './core/ssh-config.js';
-import { detectJobTarget, expandCommandTemplate, filterJobsForTarget } from './core/templates.js';
+import { detectJobTarget, expandCommandTemplate, listJobMenuEntries, normalizeJobFolder } from './core/templates.js';
 import { TextEditorBuffer } from './core/text-editor-buffer.js';
 import { openViewer } from './core/viewer.js';
 import { WorkspaceManager, buildBookmarkMenuItems } from './core/workspaces.js';
-import { isJumpSearchChar, resolveCommandLetter, resolveFileListKey, resolveWorkspaceSlot } from './input/keymap.js';
+import { isJumpSearchChar, resolveCommandLetter, resolveFileListKey, resolveSymbolKey, resolveWorkspaceSlot } from './input/keymap.js';
 import { TerminalInput } from './input/terminal-input.js';
 import { CLEAR_SCREEN, CURSOR_SHOW, SGR_RESET, SYNC_END, moveTo } from './renderer/ansi.js';
 import { captureShellScreen } from './renderer/console-capture.js';
@@ -50,15 +58,18 @@ import { ScreenRenderer } from './renderer/screen-renderer.js';
 import { detectShell } from './shell/platform.js';
 import { openWithDefaultApp, runShellCommand } from './shell/runner.js';
 import { fileGrid, moveInGrid } from './ui/layout.js';
-import { formatByteSize, formatInteger } from './ui/number-format.js';
+import { formatByteSize, formatCompactInteger, formatInteger } from './ui/number-format.js';
 import {
   renderCmdConfirmModal,
+  renderCompletionModal,
   renderConfirmModal,
   renderInputModal,
+  renderIntroModal,
   renderMenuModal,
   renderOutputModal,
   renderProgressModal,
 } from './ui/modals/CommonModals.js';
+import { renderJobMenuModal } from './ui/modals/JobMenuModal.js';
 import { DirPickerController, renderDirPickerModal } from './ui/modals/DirPickerModal.js';
 import {
   buildMcdPulldownCategories,
@@ -68,8 +79,17 @@ import {
   renderPulldownMenu,
 } from './ui/modals/PulldownMenuModal.js';
 import { SftpConnectController, renderSftpConnectModal } from './ui/modals/SftpConnectModal.js';
+import { appendShellHistory, readShellHistory } from './shell/shell-history.js';
+import {
+  filterCompletionCandidates,
+  formatCompletedToken,
+  listPathCandidates,
+  listPathExecutables,
+  longestCommonPrefix,
+  parseCompletionContext,
+} from './shell/completion.js';
 import { EditorController, renderEditorView } from './ui/views/EditorView.js';
-import { computeMainLayout, renderMainScreen } from './ui/views/MainScreenView.js';
+import { computeMainLayout, formatCmdPrompt, renderMainScreen } from './ui/views/MainScreenView.js';
 import { buildNcdLayout, computeMcdScrollPlan, findMcdDiagonalTarget, findMcdPageTarget, renderMcdView } from './ui/views/McdSpatialView.js';
 import { renderSetupView, SetupController } from './ui/views/SetupView.js';
 import { renderViewerView } from './ui/views/ViewerView.js';
@@ -130,8 +150,10 @@ export class MdirApp {
     this.screen = 'files'; // 'files' | 'mcd' | 'viewer' | 'editor' | 'setup'
     this.modal = null; // { type, ... }
     this.searchBuffer = '';
+    this.searchOriginCursor = null;
     this.statusMessage = '';
     this.statusTimer = null;
+    this.introTimer = null;
     this.diskSpace = null;
     this.visibleEntries = [];
     this.dirCursorMemory = new Map();
@@ -154,6 +176,7 @@ export class MdirApp {
     this.shellBackdrop = null;
     this._usedOverlayCurtain = false;
     this._openingCurtain = false;
+    this.selectionIncludeDirs = false;
   }
 
   get config() { return this.store.config; }
@@ -174,9 +197,33 @@ export class MdirApp {
     this.requestRender();
   }
 
+  openIntroModal(durationMs = 5000) {
+    clearTimeout(this.introTimer);
+    this.introTimer = null;
+    this.modal = { type: 'intro' };
+    if (durationMs > 0) {
+      this.introTimer = setTimeout(() => {
+        this.introTimer = null;
+        if (this.modal?.type === 'intro') {
+          this.modal = null;
+          this.requestRender();
+        }
+      }, durationMs);
+      this.introTimer.unref?.();
+    }
+  }
+
+  closeIntroModal() {
+    clearTimeout(this.introTimer);
+    this.introTimer = null;
+    if (this.modal?.type === 'intro') {
+      this.modal = null;
+    }
+  }
+
   async init() {
     this.store = await createNavigationStore(this.configPaths, { platform: this.platform });
-    this.cmdline.setHistory(this.store.commandHistory.entries);
+    await this.refreshCommandHistory();
 
     this.sessionTempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mdir-session-'));
     this.archiveVfs = new ArchiveVfs(this.registry, { tempRoot: path.join(this.sessionTempDir, 'arc-cache') });
@@ -321,24 +368,41 @@ export class MdirApp {
     if (this.startInMcd) {
       await this.openMcd({ caller: 'main' });
     } else {
+      if (!this.mcdOnly) {
+        this.openIntroModal(5000);
+      }
       this.renderNow({ forceFull: true });
     }
 
     this.detachResize = this.renderer.attachResize(() => {
       if (this.screen === 'viewer' && this.viewerState?.kind === 'image' && this.viewerState.filePath) {
         const target = this.viewerState;
-        buildImagePreview(target.filePath, {
+        Promise.resolve(this.input?.queryCellSize?.()).then(cellSize => buildImagePreview(target.filePath, {
           width: this.renderer.width,
           height: this.renderer.height,
           envInfo: this.envInfo,
           cacheDir: this.configPaths.cache,
           platform: this.platform,
-        }).then(imagePreview => {
+          cellSize,
+        })).then(imagePreview => {
           if (this.screen === 'viewer' && this.viewerState === target) {
             target.imagePreview = imagePreview;
             target.graphicRenderedKey = null;
+            if (imagePreview.animated && imagePreview.frames?.length) {
+              target.frameIndex = (target.frameIndex ?? 0) % imagePreview.frames.length;
+            }
             this.renderNow({ forceFull: true });
           }
+        }).catch(() => {});
+        return;
+      }
+      if (this.screen === 'viewer' && this.viewerState?.kind === 'video' && this.viewerState.filePath) {
+        const target = this.viewerState;
+        Promise.resolve(this.input?.queryCellSize?.()).then(async cellSize => {
+          if (this.screen !== 'viewer' || this.viewerState !== target) return;
+          target.cellSize = cellSize;
+          target.frameCache?.clear?.();
+          await this.#showVideoFrame(target, target.frameIndex ?? 0, { forceFull: true });
         }).catch(() => {});
         return;
       }
@@ -363,6 +427,8 @@ export class MdirApp {
     if (!this.running) return;
     this.running = false;
     clearTimeout(this.statusTimer);
+    clearTimeout(this.introTimer);
+    this.introTimer = null;
     process.off('SIGINT', this._sigHandler);
     process.off('SIGTERM', this._sigHandler);
     this.detachResize?.();
@@ -435,7 +501,17 @@ export class MdirApp {
   }
 
   async cleanupResources() {
+    if (this.modal?.timer) {
+      clearInterval(this.modal.timer);
+      this.modal.timer = null;
+    }
+    this.#stopViewerPlayback();
+    this.modal?.controller?.abort?.();
+    this.modal?.abortController?.abort?.();
     await this.viewerState?.session?.close?.().catch(() => {});
+    if (this.viewerState?.tempFile) {
+      await fs.rm(this.viewerState.tempFile, { force: true }).catch(() => {});
+    }
     await this.sftpVfs.disconnectAll().catch(() => {});
     await this.archiveVfs?.closeAll?.().catch(() => {});
     await this.store?.flush?.().catch(() => {});
@@ -454,7 +530,7 @@ export class MdirApp {
   }
 
   isTextInputActive() {
-    if (this.modal) return ['input', 'sftp-connect', 'dir-picker'].includes(this.modal.type);
+    if (this.modal) return ['input', 'sftp-connect', 'dir-picker', 'completion'].includes(this.modal.type);
     return this.screen === 'editor' || (this.screen === 'files' && Boolean(this.cmdline?.focused));
   }
 
@@ -478,7 +554,7 @@ export class MdirApp {
     if (this.screen === 'mcd' && this.mcdState) {
       renderMcdView(buf, this.mcdState, theme, { ascii, noColor });
     } else if (this.screen === 'viewer' && this.viewerState) {
-      renderViewerView(buf, this.viewerState, theme, { noColor });
+      renderViewerView(buf, this.viewerState, theme, { noColor, useGraphic: Boolean(this.stdout?.isTTY) });
     } else if (this.screen === 'editor' && this.editorCtrl) {
       cursorPos = renderEditorView(buf, this.editorCtrl, theme, { ascii, noColor });
     } else if (this.screen === 'setup' && this.setupCtrl) {
@@ -499,6 +575,7 @@ export class MdirApp {
         clipboard: this.workspaces.clipboard,
         cmdline: this.cmdline,
         imeMode: this.imeMode,
+        platform: this.platform,
       }, theme, { ascii, noColor });
     }
 
@@ -523,8 +600,14 @@ export class MdirApp {
         case 'input':
           cursorPos = renderInputModal(buf, this.modal, theme, { ascii, noColor });
           break;
+        case 'completion':
+          cursorPos = renderCompletionModal(buf, this.modal, theme, { ascii, noColor });
+          break;
         case 'menu':
           cursorPos = renderMenuModal(buf, this.modal, theme, { ascii, noColor });
+          break;
+        case 'job-menu':
+          cursorPos = renderJobMenuModal(buf, this.modal, theme, { ascii, noColor });
           break;
         case 'progress':
           cursorPos = renderProgressModal(buf, this.modal, theme, { ascii, noColor });
@@ -532,18 +615,29 @@ export class MdirApp {
         case 'output':
           cursorPos = renderOutputModal(buf, this.modal, theme, { ascii, noColor });
           break;
+        case 'intro':
+          cursorPos = renderIntroModal(buf, this.modal, theme, { ascii, noColor });
+          break;
       }
     }
 
     if (flush) {
       const wroteBytes = this.renderer.flush({ forceFull, cursor: cursorPos });
-      const imgViewer = this.screen === 'viewer' && !this.modal && this.viewerState?.kind === 'image'
+      const imgViewer = this.screen === 'viewer' && !this.modal && (this.viewerState?.kind === 'image' || this.viewerState?.kind === 'video')
         ? this.viewerState
         : null;
-      const graphic = imgViewer?.imagePreview?.graphicSequence;
+      let graphic = null;
+      if (imgViewer?.kind === 'video') {
+        graphic = imgViewer.currentFrame?.graphicSequence ?? null;
+      } else if (imgViewer?.kind === 'image') {
+        const p = imgViewer.imagePreview;
+        graphic = p?.animated && p.frames?.length
+          ? (p.frames[imgViewer.frameIndex ?? 0]?.graphicSequence ?? null)
+          : (p?.graphicSequence ?? null);
+      }
       const layout = imgViewer?.imageLayout;
       if (graphic && layout && this.stdout?.isTTY) {
-        const key = `${this.renderer.width}x${this.renderer.height}:${layout.startX},${layout.startY}`;
+        const key = `${this.renderer.width}x${this.renderer.height}:${layout.startX},${layout.startY}:${imgViewer.frameIndex ?? 0}`;
         if (forceFull || wroteBytes > 0 || imgViewer.graphicRenderedKey !== key) {
           this.stdout.write(moveTo(layout.startY + 1, layout.startX + 1) + graphic);
           imgViewer.graphicRenderedKey = key;
@@ -593,7 +687,7 @@ export class MdirApp {
     const filtered = filterEntries(ws.entries, {
       spec: ws.filter?.spec ?? '',
       showHidden: Boolean(this.config.showHidden),
-      caseSensitive: this.platform !== 'win32',
+      caseSensitive: false,
     });
     const sorted = sortEntries(filtered, ws.sort ?? { mode: 'name', descending: false });
 
@@ -664,6 +758,7 @@ export class MdirApp {
     ws.selection = new Set([...ws.selection].filter(p => listing.entries.some(e => e.path === p)));
     this.diskSpace = listing.diskSpace ?? null;
     this.searchBuffer = '';
+    this.searchOriginCursor = null;
 
     if (recordNav && location.scheme !== 'archive') {
       ws.navHistory ??= [];
@@ -720,6 +815,20 @@ export class MdirApp {
       this.syncImePolicy();
     }
 
+    // 0. Intro splash dismisses on any key and passes the key through
+    let introDismissed = false;
+    if (this.modal?.type === 'intro') {
+      this.closeIntroModal();
+      introDismissed = true;
+    }
+
+    // Global quit: F12 exits immediately from any modal, input, menu, or screen.
+    if (ev.key === 'f12') {
+      if (this.mcdOnly) this.mcdCancelled = true;
+      await this.shutdown();
+      return;
+    }
+
     // 1. Modal takes priority
     if (this.modal) {
       await this.handleModalKey(ev);
@@ -765,19 +874,51 @@ export class MdirApp {
     }
 
     // 3. Command line focused
-    if (this.cmdline.focused && ev.key !== 'f9') {
+    if (this.cmdline.focused) {
       const res = this.cmdline.handleKey(ev);
-      if (res.action === 'confirm-execute') {
+      if (res.action === 'help') {
+        this.openCommandLineHelpModal();
+      } else if (res.action === 'confirm-execute') {
         this.openCommandConfirm(res.command);
+      } else if (res.action === 'insert-mcd') {
+        await this.openMcd({
+          caller: 'cmdline',
+          onSelect: selected => {
+            if (selected) this.cmdline.insertPath(selected, this.ws.location?.scheme === 'sftp' ? 'posix' : this.shell.dialect);
+            this.cmdline.focus();
+          },
+        });
+      } else if (res.action === 'insert-bookmark') {
+        this.openBookmarksMenu({
+          caller: 'cmdline',
+          onSelect: selected => {
+            if (selected) this.cmdline.insertPath(selected, this.ws.location?.scheme === 'sftp' ? 'posix' : this.shell.dialect);
+            this.cmdline.focus();
+          },
+          onCancel: () => {
+            this.cmdline.focus();
+          },
+        });
+      } else if (res.action === 'quit') {
+        await this.shutdown();
+        return;
       } else if (res.action === 'insert-dir-picker') {
         this.openDirPicker({
           mode: 'insert-cmd',
-          title: '명령어에 삽입할 경로 선택',
+          title: 'Insert Path',
           initialPath: this.formatDisplayPath(this.ws.location),
           onConfirm: selected => {
             if (selected) this.cmdline.insertPath(selected, this.ws.location?.scheme === 'sftp' ? 'posix' : this.shell.dialect);
           },
         });
+      } else if (res.action === 'open-history') {
+        await this.openCommandHistoryModal({ returnFocusToCmdline: true });
+      } else if (res.action === 'open-job') {
+        this.openJobMenu({ returnFocusToCmdline: true });
+      } else if (res.action === 'save-job') {
+        this.openSaveJobFromCmdlineModal({ returnFocusToCmdline: true });
+      } else if (res.action === 'complete') {
+        await this.triggerCommandCompletion();
       }
       this.requestRender();
       return;
@@ -785,8 +926,14 @@ export class MdirApp {
 
     // 4. Main file list
     const action = resolveFileListKey(ev, { searchActive: this.searchBuffer.length > 0 });
-    if (!action) return;
-    if (action.clearSearch) this.searchBuffer = '';
+    if (!action) {
+      if (introDismissed) this.requestRender();
+      return;
+    }
+    if (action.clearSearch) {
+      this.searchBuffer = '';
+      this.searchOriginCursor = null;
+    }
     await this.executeFileListAction(action);
     this.requestRender();
   }
@@ -802,17 +949,25 @@ export class MdirApp {
         return;
 
       case 'jump-search': {
+        if (!this.searchBuffer) {
+          this.searchOriginCursor = ws.cursor;
+        }
         this.searchBuffer += action.text;
-        const idx = findNextMatch(entries, this.searchBuffer, -1, { mode: 'prefix' });
-        const fallback = idx >= 0 ? idx : findNextMatch(entries, this.searchBuffer, -1, { mode: 'contains' });
+        const origin = Number.isInteger(this.searchOriginCursor) ? this.searchOriginCursor : ws.cursor;
+        const idx = findNextMatch(entries, this.searchBuffer, origin, { mode: 'prefix' });
+        const fallback = idx >= 0 ? idx : findNextMatch(entries, this.searchBuffer, origin, { mode: 'contains' });
         if (fallback >= 0) ws.cursor = fallback;
         return;
       }
       case 'search-backspace': {
         this.searchBuffer = Array.from(this.searchBuffer).slice(0, -1).join('');
-        if (this.searchBuffer) {
-          const idx = findNextMatch(entries, this.searchBuffer, -1, { mode: 'prefix' });
-          if (idx >= 0) ws.cursor = idx;
+        if (!this.searchBuffer) {
+          this.searchOriginCursor = null;
+        } else {
+          const origin = Number.isInteger(this.searchOriginCursor) ? this.searchOriginCursor : ws.cursor;
+          const idx = findNextMatch(entries, this.searchBuffer, origin, { mode: 'prefix' });
+          const fallback = idx >= 0 ? idx : findNextMatch(entries, this.searchBuffer, origin, { mode: 'contains' });
+          if (fallback >= 0) ws.cursor = fallback;
         }
         return;
       }
@@ -844,9 +999,72 @@ export class MdirApp {
         }
         return;
       }
+      case 'drive-start': {
+        const idx = entries.findIndex(e => e.kind === 'drive');
+        if (idx >= 0) ws.cursor = idx;
+        return;
+      }
+      case 'drive-end': {
+        let idx = -1;
+        for (let i = entries.length - 1; i >= 0; i--) {
+          if (entries[i].kind === 'drive') { idx = i; break; }
+        }
+        if (idx >= 0) ws.cursor = idx;
+        return;
+      }
       case 'cancel-search':
         this.searchBuffer = '';
+        this.searchOriginCursor = null;
         return;
+
+      case 'select-up':
+      case 'select-down':
+      case 'select-left':
+      case 'select-right':
+      case 'select-page-up':
+      case 'select-page-down':
+      case 'select-home':
+      case 'select-end': {
+        if (entries.length === 0) return;
+        const showCmd = Boolean(this.cmdline.visible ?? (this.cmdline.focused || this.cmdline.hasContent));
+        const prompt = formatCmdPrompt(ws.location, this.platform);
+        const cmdBarHeight = showCmd ? this.cmdline.visibleHeight(Math.min(3, Math.max(1, this.renderer.height - 8)), { width: this.renderer.width, prompt }) : 0;
+        const layout = computeMainLayout(this.renderer.width, this.renderer.height, { cmdBarHeight });
+        const baseLayout = cmdBarHeight > 0 ? computeMainLayout(this.renderer.width, this.renderer.height, { cmdBarHeight: 0 }) : layout;
+        const grid = fileGrid(entries.length, this.renderer.width, layout.gridHeight, this.getCurrentColumnMode(), {
+          verticalDivider: true,
+          autoRows: baseLayout.gridHeight,
+        });
+        const keyMap = {
+          'select-up': 'upArrow',
+          'select-down': 'downArrow',
+          'select-left': 'leftArrow',
+          'select-right': 'rightArrow',
+          'select-page-up': 'pageUp',
+          'select-page-down': 'pageDown',
+          'select-home': 'home',
+          'select-end': 'end',
+        };
+        const prevCursor = ws.cursor;
+        const nextCursor = moveInGrid({ [keyMap[action.type]]: true }, prevCursor, entries.length, grid);
+        const includeLanding = action.type === 'select-home' || action.type === 'select-end' || prevCursor === nextCursor;
+        const toggleAt = idx => {
+          const item = entries[idx];
+          if (!selectable(item)) return;
+          if (!ws.selection.delete(item.path)) ws.selection.add(item.path);
+        };
+        if (prevCursor === nextCursor) {
+          toggleAt(prevCursor);
+        } else if (nextCursor > prevCursor) {
+          const endIdx = includeLanding ? nextCursor : nextCursor - 1;
+          for (let i = prevCursor; i <= endIdx; i++) toggleAt(i);
+        } else {
+          const endIdx = includeLanding ? nextCursor : nextCursor + 1;
+          for (let i = prevCursor; i >= endIdx; i--) toggleAt(i);
+        }
+        ws.cursor = nextCursor;
+        return;
+      }
 
       case 'up':
       case 'down':
@@ -860,8 +1078,8 @@ export class MdirApp {
       case 'screen-page-down':
       case 'screen-home':
       case 'screen-end': {
-        const showCmd = Boolean(this.cmdline.focused || this.cmdline.hasContent);
-        const prompt = ws.location?.scheme === 'sftp' ? 'sftp$ ' : '$ ';
+        const showCmd = Boolean(this.cmdline.visible ?? (this.cmdline.focused || this.cmdline.hasContent));
+        const prompt = formatCmdPrompt(ws.location, this.platform);
         const cmdBarHeight = showCmd ? this.cmdline.visibleHeight(Math.min(3, Math.max(1, this.renderer.height - 8)), { width: this.renderer.width, prompt }) : 0;
         const layout = computeMainLayout(this.renderer.width, this.renderer.height, { cmdBarHeight });
         const baseLayout = cmdBarHeight > 0 ? computeMainLayout(this.renderer.width, this.renderer.height, { cmdBarHeight: 0 }) : layout;
@@ -936,35 +1154,52 @@ export class MdirApp {
       }
 
       case 'invert-selection': {
+        const includeDirs = action.includeDirs ?? Boolean(this.selectionIncludeDirs);
         for (const e of entries) {
           if (!selectable(e)) continue;
+          const isDir = e.kind === 'directory' || (e.kind === 'symlink' && e.linkTargetKind === 'directory');
+          if (!includeDirs && isDir) continue;
           if (!ws.selection.delete(e.path)) ws.selection.add(e.path);
         }
         return;
       }
 
-      case 'select-same-ext': {
-        if (!cur || cur.kind !== 'file') return;
-        const ext = path.extname(cur.name).toLowerCase();
-        for (const e of entries) {
-          if (e.kind === 'file' && path.extname(e.name).toLowerCase() === ext) ws.selection.add(e.path);
-        }
-        this.setStatus(`${ext || '확장자 없음'} 파일 선택 완료`);
-        return;
-      }
-
       case 'select-pattern':
+        this.openInputModal({
+          title: 'Select Pattern',
+          prompt: '와일드카드 패턴 입력 (예: *.js, *.log)',
+          initialValue: '*',
+          checkbox: {
+            label: '디렉터리 포함',
+            checked: this.selectionIncludeDirs,
+          },
+          onConfirm: (pattern, { checked = false } = {}) => {
+            if (!pattern) return;
+            const includeDirs = Boolean(checked);
+            this.selectionIncludeDirs = includeDirs;
+            const match = compileFileSpec(pattern, { caseSensitive: false, dos: false });
+            for (const e of entries) {
+              if (!selectable(e)) continue;
+              const isDir = e.kind === 'directory' || (e.kind === 'symlink' && e.linkTargetKind === 'directory');
+              if (!includeDirs && isDir) continue;
+              if (!match(e.name)) continue;
+              ws.selection.add(e.path);
+            }
+          },
+        });
+        return;
+
       case 'deselect-pattern':
         this.openInputModal({
-          title: action.type === 'select-pattern' ? '패턴으로 선택 (+)' : '패턴으로 해제 (-)',
+          title: 'Deselect Pattern',
           prompt: '와일드카드 패턴 입력 (예: *.js, *.log)',
           initialValue: '*',
           onConfirm: pattern => {
-            const match = compileFileSpec(pattern, { caseSensitive: this.platform !== 'win32', dos: false });
+            if (!pattern) return;
+            const match = compileFileSpec(pattern, { caseSensitive: false, dos: false });
             for (const e of entries) {
               if (!selectable(e) || !match(e.name)) continue;
-              if (action.type === 'select-pattern') ws.selection.add(e.path);
-              else ws.selection.delete(e.path);
+              ws.selection.delete(e.path);
             }
           },
         });
@@ -991,7 +1226,8 @@ export class MdirApp {
         const isMove = action.type === 'move';
         this.openDirPicker({
           mode: isMove ? 'move' : 'copy',
-          title: `${isMove ? '이동' : '복사'} 대상 경로 (${items.length}개)`,
+          title: isMove ? `Move (${items.length})` : `Copy (${items.length})`,
+          titleHotkey: isMove ? 'M' : 'C',
           initialPath: this.formatDisplayPath(ws.location),
           onConfirm: async destStr => {
             if (!destStr) return;
@@ -1011,7 +1247,7 @@ export class MdirApp {
         // Spec 2 D7: destructive confirm defaults focus to Cancel (index 1)
         this.modal = {
           type: 'confirm',
-          title: '삭제 확인',
+          title: 'Delete',
           lines: [
             `선택한 ${items.length}개 항목을 삭제할까요?`,
             items.slice(0, 3).map(i => `• ${i.name}`).join('  ') + (items.length > 3 ? ' ...' : ''),
@@ -1029,7 +1265,8 @@ export class MdirApp {
       case 'rename': {
         if (!selectable(cur)) return;
         this.openInputModal({
-          title: '이름 변경',
+          title: 'Rename',
+          titleHotkey: 'R',
           prompt: `새 이름 (${cur.name}):`,
           initialValue: cur.name,
           onConfirm: async newName => {
@@ -1051,7 +1288,8 @@ export class MdirApp {
 
       case 'mkdir':
         this.openInputModal({
-          title: '새 폴더 만들기',
+          title: 'Make Directory',
+          titleHotkey: 'K',
           prompt: '폴더 이름:',
           initialValue: '',
           onConfirm: async dirName => {
@@ -1073,10 +1311,11 @@ export class MdirApp {
         if (!selectable(cur)) return;
         this.modal = {
           type: 'menu',
-          title: `속성/정보 · ${cur.name}`,
+          title: `File Info - ${cur.name}`,
+          titleHotkey: 'I',
           items: [
             { label: `경로: ${cur.path}` },
-            { label: `유형: ${cur.kind} · 크기: ${cur.size} bytes` },
+            { label: `유형: ${cur.kind} · 크기: ${formatCompactInteger(cur.size)} bytes` },
             { label: `읽기 전용 토글 (현재: ${cur.isReadOnly ? '예' : '아니오'})`, action: 'toggle-ro' },
           ],
           cursor: 2,
@@ -1117,15 +1356,19 @@ export class MdirApp {
         return;
 
       case 'dir-picker':
-      case 'history':
         this.openDirPicker({
           mode: 'navigate',
-          title: action.type === 'history' ? '경로 이동 · 이중 히스토리' : '경로 이동',
+          title: 'Go to Path',
+          titleHotkey: 'G',
           initialPath: this.formatDisplayPath(ws.location),
           onConfirm: async target => {
             if (target) await this.navigateToUriOrPath(target);
           },
         });
+        return;
+
+      case 'history':
+        await this.openCommandHistoryModal({ returnFocusToCmdline: false });
         return;
 
       case 'bookmarks':
@@ -1158,7 +1401,9 @@ export class MdirApp {
         return;
 
       case 'toggle-cmdline':
-        this.cmdline.toggleFocus();
+        if (this.cmdline.toggleFocus()) {
+          await this.refreshCommandHistory();
+        }
         return;
 
       case 'insert-filename': {
@@ -1166,16 +1411,29 @@ export class MdirApp {
         if (!items.length) return;
         const dialect = ws.location?.scheme === 'sftp' ? 'posix' : this.shell.dialect;
         this.cmdline.insertFilenames(items.map(i => i.name), dialect);
+        this.cmdline.focus();
         this.setStatus(`명령어에 ${items.length}개 파일명 삽입`);
+        return;
+      }
+
+      case 'cmdline-filename': {
+        const items = this.getTargetEntries();
+        if (!items.length) return;
+        const dialect = ws.location?.scheme === 'sftp' ? 'posix' : this.shell.dialect;
+        this.cmdline.clear();
+        if (items.length === 1 && items[0].isExecutable) {
+          const prefill = formatExecutablePrefill(items[0].name, { platform: this.platform, dialect });
+          this.cmdline.prefill(prefill, null, { focus: true });
+        } else {
+          this.cmdline.insertFilenames(items.map(i => i.name), dialect);
+          this.cmdline.focus();
+        }
+        this.setStatus(`${items.length}개 파일명으로 새 명령 입력`);
         return;
       }
 
       case 'job-menu':
         this.openJobMenu();
-        return;
-
-      case 'my-menu':
-        this.openMyMenu();
         return;
 
       case 'setup':
@@ -1185,7 +1443,8 @@ export class MdirApp {
 
       case 'find':
         this.openInputModal({
-          title: '파일 찾기 (Any+F / /)',
+          title: 'Find',
+          titleHotkey: 'F',
           prompt: '현재 폴더에서 찾을 파일명 패턴:',
           initialValue: this.lastFindPattern || '*',
           onConfirm: pattern => {
@@ -1198,7 +1457,7 @@ export class MdirApp {
             }
             this.modal = {
               type: 'menu',
-              title: `검색 결과 (${hits.length}건)`,
+              title: `Search Results (${hits.length})`,
               items: hits.map(h => ({ label: h.name, detail: h.kind === 'directory' ? '<DIR>' : `${h.size}B`, entry: h })),
               cursor: 0,
               onSelect: item => {
@@ -1213,24 +1472,23 @@ export class MdirApp {
       case 'help':
         this.modal = {
           type: 'menu',
-          title: 'MDIR 단축키 도움말 (F1 / ?)',
+          title: 'Help',
           readOnly: true,
+          hint: 'Esc / Enter 닫기',
           items: [
-            { label: 'Any+C / X / V : 복사 / 잘라내기 / 붙여넣기 (클립보드)' },
-            { label: 'F5 / Any+M(F6) / F8(Del) / Any+R(F2) / Any+K(F7) : 복사/이동/삭제/이름변경/폴더생성 · Any+D 드라이브' },
-            { label: 'Any+P(F3) 보기 · Any+E(F4) 편집 · Any+A 압축  F9 풀다운 메뉴 · Any+I 속성' },
-            { label: 'Any+T(F10) MCD 공간지도 · Any+G 경로입력 · Any+H 히스토리 · Any+B(F11) 북마크' },
-            { label: '~ 홈 · Any+1~7 북마크 작업공간 · Any+9 압축전용 · Any+0 SFTP전용 · Any+N SFTP연결' },
-            { label: 'Tab 명령어모드 왕복 · , 파일명삽입 · Any+J Job · Any+Y mY menu · Any+O 상세셋업' },
-            { label: 'Any+S 정렬 · Any+W 단수(auto/1~6) · Any+Z 숨김토글 · Space/*/+/-/=/U 선택 · F12/Any+Q 종료' },
-            { label: 'Any+L 링크 만들기 / 수정 · [ / { 이전 검색 일치 · ] / } 다음 검색 일치' },
+            { label: '단축키를 가지는 모든 기능은 풀다운 메뉴(F9 / Any+U)에 있습니다.' },
+            { label: '풀다운 메뉴가 곧 도움말입니다.' },
+            { label: '풀다운 메뉴에서 모르는 기능이 있을 때 F1을 누르면' },
+            { label: '해당 기능에 대한 설명이 따로 뜹니다.' },
           ],
           cursor: 0,
         };
         return;
 
       case 'escape':
-        if (ws.selection.size > 0) {
+        if (this.cmdline.visible && !this.cmdline.focused) {
+          this.cmdline.hide();
+        } else if (ws.selection.size > 0) {
           ws.selection.clear();
           this.setStatus('선택을 해제했습니다.');
         } else if (this.workspaces.clipboard) {
@@ -1289,6 +1547,27 @@ export class MdirApp {
       return;
     }
 
+    if (cur.kind === 'symlink') {
+      if (cur.error) {
+        this.setStatus(`링크 대상을 찾을 수 없습니다: ${cur.linkTarget ?? cur.name}`);
+        return;
+      }
+      let isDirLink = cur.linkTargetKind === 'directory';
+      if (!isDirLink && ws.location.scheme === 'local' && !cur.linkTargetKind) {
+        try {
+          isDirLink = (await fs.stat(cur.path)).isDirectory();
+        } catch {
+          this.setStatus(`링크 대상을 찾을 수 없습니다: ${cur.linkTarget ?? cur.name}`);
+          return;
+        }
+      }
+      if (isDirLink) {
+        const nextLoc = { ...ws.location, path: cur.path };
+        await this.loadLocation(nextLoc, { recordHistory: true });
+        return;
+      }
+    }
+
     // Archive file -> open in dedicated slot 9 ([9:ARC]) (Spec 9 D1)
     if (cur.archiveFormat && ws.location.scheme === 'local') {
       await this.openArchiveInSlot9(cur);
@@ -1313,7 +1592,7 @@ export class MdirApp {
     if (assoc.length > 1) {
       this.modal = {
         type: 'menu',
-        title: `열기 방법 선택 · ${cur.name}`,
+        title: `Open With - ${cur.name}`,
         items: assoc.map((r, i) => ({ hotkey: String(i + 1), label: r.name, detail: `[${r.mode}]`, runner: r })),
         cursor: 0,
         onSelect: async item => { await this.runAssociation(item.runner, cur); },
@@ -1364,21 +1643,104 @@ export class MdirApp {
     });
   }
 
+  async #withBusyProgressModal({ title, titleHotkey, item, statsText, cancellable = true }, fn) {
+    const ac = cancellable ? new AbortController() : null;
+    const progressModal = {
+      type: 'progress',
+      title,
+      titleHotkey,
+      item,
+      statsText,
+      done: 0,
+      total: 0,
+      count: 0,
+      indeterminate: true,
+      phase: 0,
+      abortController: ac,
+      timer: null,
+    };
+    this.modal = progressModal;
+    this.requestRender({ immediate: true });
+
+    progressModal.timer = setInterval(() => {
+      if (this.modal === progressModal && progressModal.indeterminate) {
+        progressModal.phase = (progressModal.phase + 1) % 128;
+        this.requestRender();
+      }
+    }, 120);
+    progressModal.timer.unref?.();
+
+    const restoreModal = () => {
+      if (this.modal !== progressModal && !ac?.signal.aborted) {
+        this.modal = progressModal;
+        this.requestRender({ immediate: true });
+      }
+    };
+
+    try {
+      return await fn({ signal: ac?.signal, modal: progressModal, restoreModal });
+    } finally {
+      if (progressModal.timer) {
+        clearInterval(progressModal.timer);
+        progressModal.timer = null;
+      }
+      if (this.modal === progressModal) {
+        this.modal = null;
+        this.requestRender();
+      }
+    }
+  }
+
   async openArchiveInSlot9(entry) {
     const sourceLoc = localLocation(entry.path, this.platform);
+    let aborted = false;
     try {
-      const mount = await this.archiveVfs.mount(sourceLoc);
-      this.workspaces.openArchiveInSlot9(mount.root, {
-        rootId: mount.root.rootId,
-        format: mount.format,
-        hostFilePath: entry.path,
-        hostLocation: this.ws.location,
-        writable: mount.writable,
+      await this.#withBusyProgressModal({
+        title: 'Archive',
+        titleHotkey: 'A',
+        item: entry.name,
+        statsText: '압축 파일 여는 중...',
+      }, async ({ signal, modal }) => {
+        try {
+          const mount = await this.archiveVfs.mount(sourceLoc, {
+            signal,
+            onProgress: p => {
+              if (this.modal !== modal || !p) return;
+              if (p.bytesTotal > 0) {
+                modal.indeterminate = false;
+                modal.done = p.bytesDone ?? modal.done;
+                modal.total = p.bytesTotal;
+                modal.statsText = null;
+              } else if (p.count > 0 || p.entries > 0) {
+                modal.count = p.count ?? p.entries;
+                modal.statsText = `${modal.count}개 항목 읽는 중...`;
+              }
+              this.requestRender();
+            },
+          });
+          signal?.throwIfAborted();
+          this.workspaces.openArchiveInSlot9(mount.root, {
+            rootId: mount.root.rootId,
+            format: mount.format,
+            hostFilePath: entry.path,
+            hostLocation: this.ws.location,
+            writable: mount.writable,
+          });
+          modal.statsText = '압축 목록 불러오는 중...';
+          this.requestRender();
+          await this.loadLocation(mount.root);
+        } catch (err) {
+          if (signal?.aborted) aborted = true;
+          throw err;
+        }
       });
-      await this.loadLocation(mount.root);
       this.setStatus(`[9:ARC] ${entry.name} 열림 (원래 작업공간과 1키 왕복 가능)`);
     } catch (err) {
-      this.setStatus(`압축 열기 실패: ${err.message}`);
+      if (aborted) {
+        this.setStatus('압축 열기 취소됨');
+      } else {
+        this.setStatus(`압축 열기 실패: ${err.message}`);
+      }
     }
   }
 
@@ -1395,7 +1757,8 @@ export class MdirApp {
     if (res.action === 'needs-register') {
       this.modal = {
         type: 'confirm',
-        title: `${slot}번 북마크 등록`,
+        title: `Register Bookmark ${slot}`,
+        titleHotkey: 'B',
         lines: [`${slot}번 북마크가 비어 있습니다. 현재 폴더를 등록할까요?`, this.formatDisplayPath(this.ws.location)],
         buttons: ['등록', '취소'],
         focus: 0,
@@ -1473,7 +1836,7 @@ export class MdirApp {
     const picked = await new Promise(resolve => {
       this.modal = {
         type: 'menu',
-        title: `파일 충돌: ${name}`,
+        title: `File Conflict - ${name}`,
         items: menuItems,
         cursor: 0,
         onSelect: item => resolve(item?.resolution ?? 'skip'),
@@ -1485,7 +1848,8 @@ export class MdirApp {
     if (picked === 'rename') {
       const newName = await new Promise(resolve => {
         this.openInputModal({
-          title: '새 이름 입력',
+          title: 'Rename',
+          titleHotkey: 'R',
           prompt: `충돌 대상: ${name}`,
           initialValue: this.suggestCopyName(name, 1),
           onConfirm: val => resolve(val),
@@ -1540,7 +1904,8 @@ export class MdirApp {
     const ac = new AbortController();
     const progressModal = {
       type: 'progress',
-      title: move ? '이동 중' : '복사 중',
+      title: move ? 'Move' : 'Copy',
+      titleHotkey: move ? 'M' : 'C',
       item: items[0]?.name || '',
       done: 0,
       total: items.reduce((s, i) => s + Math.max(0, i.size || 0), 0),
@@ -1630,7 +1995,7 @@ export class MdirApp {
         const mb = (entry.size / (1024 * 1024)).toFixed(2);
         this.modal = {
           type: 'confirm',
-          title: '원격 파일 다운로드 확인',
+          title: 'Download Remote File',
           lines: [`파일 크기 ${mb} MB, 현재 회선 기준 약 ${Math.ceil(est)}초 예상`, '내려받아 열까요?'],
           buttons: ['내려받기 (Y)', '취소 (N)'],
           focus: 0,
@@ -1666,17 +2031,155 @@ export class MdirApp {
     }
   }
 
+  #stopViewerPlayback(v = this.viewerState) {
+    if (!v) return;
+    if (v.playbackTimer) {
+      clearTimeout(v.playbackTimer);
+      v.playbackTimer = null;
+    }
+    v.playbackGeneration = (v.playbackGeneration ?? 0) + 1;
+  }
+
+  #scheduleViewerPlayback(v) {
+    if (!v || !v.playing || this.screen !== 'viewer' || this.viewerState !== v) return;
+    if (v.playbackTimer) {
+      clearTimeout(v.playbackTimer);
+      v.playbackTimer = null;
+    }
+    const gen = ++v.playbackGeneration;
+    if (v.kind === 'image' && v.imagePreview?.animated && v.imagePreview.frames?.length > 1) {
+      const frames = v.imagePreview.frames;
+      const cur = frames[v.frameIndex ?? 0] ?? frames[0];
+      const delay = Math.max(30, cur.delayMs ?? 100);
+      v.playbackTimer = setTimeout(() => {
+        if (v.playbackGeneration !== gen || !v.playing || this.screen !== 'viewer' || this.viewerState !== v) return;
+        v.frameIndex = ((v.frameIndex ?? 0) + 1) % frames.length;
+        v.graphicRenderedKey = null;
+        this.renderNow();
+        this.#scheduleViewerPlayback(v);
+      }, delay);
+      v.playbackTimer.unref?.();
+      return;
+    }
+    if (v.kind === 'video' && v.timestamps?.length > 1 && !v.videoError) {
+      v.playbackTimer = setTimeout(async () => {
+        if (v.playbackGeneration !== gen || !v.playing || this.screen !== 'viewer' || this.viewerState !== v) return;
+        const nextIdx = ((v.frameIndex ?? 0) + 1) % v.timestamps.length;
+        v.frameIndex = nextIdx;
+        await this.#showVideoFrame(v, nextIdx);
+        if (v.playbackGeneration === gen && v.playing && this.screen === 'viewer' && this.viewerState === v) {
+          this.#scheduleViewerPlayback(v);
+        }
+      }, 1000);
+      v.playbackTimer.unref?.();
+    }
+  }
+
+  async #showVideoFrame(v, index, { forceFull = false } = {}) {
+    if (!v || v.kind !== 'video' || !v.timestamps?.length) return;
+    const safeIdx = ((index % v.timestamps.length) + v.timestamps.length) % v.timestamps.length;
+    v.frameIndex = safeIdx;
+    const cached = v.frameCache?.get(safeIdx);
+    if (cached) {
+      v.currentFrame = cached;
+      v.graphicRenderedKey = null;
+      this.renderNow({ forceFull });
+      return;
+    }
+    const seekGen = ++v.seekGeneration;
+    const frame = await decodeVideoFramePreview(v.filePath, v.timestamps[safeIdx], {
+      width: this.renderer.width,
+      height: this.renderer.height,
+      envInfo: this.envInfo,
+      cellSize: v.cellSize,
+      meta: v.videoMeta,
+    });
+    if (v.seekGeneration !== seekGen || this.screen !== 'viewer' || this.viewerState !== v) return;
+    if (!frame.error) v.frameCache?.set(safeIdx, frame);
+    v.currentFrame = frame;
+    v.graphicRenderedKey = null;
+    this.renderNow({ forceFull });
+  }
+
   async launchViewerOnLocalFile(filePath, name, { tempFile = null, remoteLoc = null } = {}) {
     if (isImageFile(name)) {
+      const cellSize = await this.input?.queryCellSize?.();
       const imagePreview = await buildImagePreview(filePath, {
         width: this.renderer.width,
         height: this.renderer.height,
         envInfo: this.envInfo,
         cacheDir: this.configPaths.cache,
         platform: this.platform,
+        cellSize,
       });
-      this.viewerState = { kind: 'image', name, filePath, tempFile, imagePreview, graphicRenderedKey: null };
+      const animated = Boolean(imagePreview.animated && imagePreview.frames?.length > 1);
+      this.viewerState = {
+        kind: 'image',
+        name,
+        filePath,
+        tempFile,
+        imagePreview,
+        frameIndex: 0,
+        playing: animated,
+        playbackTimer: null,
+        playbackGeneration: 0,
+        graphicRenderedKey: null,
+      };
       this.screen = 'viewer';
+      if (animated) this.#scheduleViewerPlayback(this.viewerState);
+      return;
+    }
+
+    if (isVideoFile(name)) {
+      const cellSize = await this.input?.queryCellSize?.();
+      let aborted = false;
+      let session = null;
+      try {
+        session = await this.#withBusyProgressModal({
+          title: 'Video Preview',
+          titleHotkey: 'V',
+          item: name,
+          statsText: '동영상 프레임 분석 중...',
+        }, async ({ signal }) => {
+          try {
+            return await buildVideoPreviewSession(filePath, {
+              width: this.renderer.width,
+              height: this.renderer.height,
+              envInfo: this.envInfo,
+              cellSize,
+              signal,
+            });
+          } catch (err) {
+            if (signal?.aborted) aborted = true;
+            throw err;
+          }
+        });
+      } catch (err) {
+        if (tempFile) await fs.rm(tempFile, { force: true }).catch(() => {});
+        this.setStatus(aborted ? '동영상 미리보기 취소됨' : `동영상 미리보기 실패: ${err.message}`);
+        return;
+      }
+      const canAutoPlay = Boolean(session.timestamps?.length > 1 && !session.error);
+      this.viewerState = {
+        kind: 'video',
+        name,
+        filePath,
+        tempFile,
+        cellSize,
+        videoMeta: session.meta,
+        timestamps: session.timestamps,
+        frameCache: session.frameCache,
+        currentFrame: session.currentFrame,
+        videoError: session.error,
+        frameIndex: 0,
+        playing: canAutoPlay,
+        playbackTimer: null,
+        playbackGeneration: 0,
+        seekGeneration: 0,
+        graphicRenderedKey: null,
+      };
+      this.screen = 'viewer';
+      if (canAutoPlay) this.#scheduleViewerPlayback(this.viewerState);
       return;
     }
 
@@ -1743,7 +2246,11 @@ export class MdirApp {
 
     const vCmd = resolveCommandLetter(ev, { allowAllCtrl: true });
     if (ev.key === 'escape' || ev.key === 'q' || vCmd === 'q' || ev.key === 'f12') {
-      const hadGraphic = Boolean(v.kind === 'image' && v.imagePreview?.graphicSequence);
+      this.#stopViewerPlayback(v);
+      const hadGraphic = Boolean(
+        (v.kind === 'image' && (v.imagePreview?.graphicSequence || v.imagePreview?.frames?.some(f => f.graphicSequence)))
+        || (v.kind === 'video' && v.currentFrame?.graphicSequence),
+      );
       const clearSeq = v.imagePreview?.clearSequence;
       await v.session?.close?.().catch(() => {});
       if (v.tempFile) await fs.rm(v.tempFile, { force: true }).catch(() => {});
@@ -1752,6 +2259,49 @@ export class MdirApp {
       if (hadGraphic) {
         if (clearSeq && this.stdout?.isTTY) this.stdout.write(clearSeq);
         this.renderer?.invalidate();
+      }
+      return;
+    }
+
+    if (v.kind === 'image' && v.imagePreview?.animated && v.imagePreview.frames?.length > 1) {
+      const len = v.imagePreview.frames.length;
+      if (ev.key === 'space') {
+        v.playing = !v.playing;
+        if (v.playing) this.#scheduleViewerPlayback(v);
+        else this.#stopViewerPlayback(v);
+        return;
+      }
+      if (ev.key === 'left' || ev.key === 'right') {
+        v.playing = false;
+        this.#stopViewerPlayback(v);
+        v.frameIndex = ev.key === 'right'
+          ? ((v.frameIndex ?? 0) + 1) % len
+          : ((v.frameIndex ?? 0) - 1 + len) % len;
+        v.graphicRenderedKey = null;
+        return;
+      }
+      return;
+    }
+
+    if (v.kind === 'video') {
+      const len = v.timestamps?.length ?? 0;
+      if (ev.key === 'space' && len > 1 && !v.videoError) {
+        v.playing = !v.playing;
+        if (v.playing) this.#scheduleViewerPlayback(v);
+        else this.#stopViewerPlayback(v);
+        return;
+      }
+      if ((ev.key === 'left' || ev.key === 'right') && len > 1 && !v.videoError) {
+        const nextIdx = ev.key === 'right'
+          ? ((v.frameIndex ?? 0) + 1) % len
+          : ((v.frameIndex ?? 0) - 1 + len) % len;
+        const wasPlaying = v.playing;
+        this.#stopViewerPlayback(v);
+        await this.#showVideoFrame(v, nextIdx);
+        if (wasPlaying && v.playing && this.screen === 'viewer' && this.viewerState === v) {
+          this.#scheduleViewerPlayback(v);
+        }
+        return;
       }
       return;
     }
@@ -2072,18 +2622,14 @@ export class MdirApp {
     if (ev.key === 'f1') {
       this.modal = {
         type: 'menu',
-        title: 'MCD 단축키 도움말 (F1)',
+        title: 'MCD Help',
         readOnly: true,
+        hint: 'Esc / Enter 닫기',
         items: [
-          { label: 'F1 : 도움말 · F2 : 폴더 이름 변경' },
-          { label: 'F3 : 현재 폴더 크기 · Any+F3 : 하위 포함 전체 크기' },
-          { label: 'F4 / +/- : 하위 폴더 열기/접기 토글' },
-          { label: 'F5 : 폴더 복사 · F6 : 폴더 이동' },
-          { label: 'F7 / Ins / Any+K : 새 폴더 · F8 / Del : 폴더 삭제' },
-          { label: 'F9 : 풀다운 메뉴 · F10 / Esc : 취소' },
-          { label: 'F11 / Any+B : 북마크 · F12 / Any+Q : 종료' },
-          { label: 'Any+R : 디스크 재스캔 · Any+Z : 숨김/시스템 폴더 토글' },
-          { label: 'Any+D : 드라이브 선택 · Any+↑/→ : 대각선 이동 · Home/End/PgUp/PgDn' },
+          { label: 'MCD의 모든 단축키 기능은 풀다운 메뉴(F9)에 있습니다.' },
+          { label: '풀다운 메뉴가 곧 도움말입니다.' },
+          { label: '풀다운 메뉴에서 모르는 기능이 있을 때 F1을 누르면' },
+          { label: '해당 기능에 대한 설명이 따로 뜹니다.' },
         ],
         cursor: 0,
       };
@@ -2205,7 +2751,8 @@ export class MdirApp {
       const oldName = path.basename(targetPath);
       const parentDir = path.dirname(targetPath);
       this.openInputModal({
-        title: 'MCD 폴더 이름 변경',
+        title: 'Rename',
+        titleHotkey: 'R',
         prompt: `새 폴더 이름 (${oldName}):`,
         initialValue: oldName,
         onConfirm: async rawName => {
@@ -2245,7 +2792,8 @@ export class MdirApp {
       const parentDir = path.dirname(targetPath);
       this.openDirPicker({
         mode: isMove ? 'move' : 'copy',
-        title: `MCD 폴더 ${isMove ? '이동' : '복사'} 대상 경로 (${folderName})`,
+        title: `${isMove ? 'Move' : 'Copy'} (${folderName})`,
+        titleHotkey: isMove ? 'M' : 'C',
         initialPath: parentDir,
         onConfirm: async destStr => {
           if (!destStr) return;
@@ -2343,7 +2891,8 @@ export class MdirApp {
           return;
         }
         this.openInputModal({
-          title: 'MCD 새 폴더 만들기',
+          title: 'Make Directory',
+          titleHotkey: 'K',
           prompt: `${parentPath} 아래 폴더 이름:`,
           initialValue: '',
           onConfirm: async rawName => {
@@ -2376,7 +2925,7 @@ export class MdirApp {
         const nonEmpty = Array.isArray(entries) && entries.length > 0;
         this.modal = {
           type: 'confirm',
-          title: 'MCD 폴더 삭제 확인',
+          title: 'Delete',
           lines: [
             targetPath,
             nonEmpty ? '하위 항목이 모두 영구 삭제됩니다. 삭제할까요?' : '빈 폴더를 삭제할까요?',
@@ -2396,6 +2945,15 @@ export class MdirApp {
             this.requestRender();
           },
         };
+        return;
+      }
+      const millerSymbol = resolveSymbolKey(ev);
+      if (!ev.ctrl && !ev.alt && !ev.meta && mcd.searchBuffer && (millerSymbol === '[' || millerSymbol === '{')) {
+        mcd.miller.prevMatch();
+        return;
+      }
+      if (!ev.ctrl && !ev.alt && !ev.meta && mcd.searchBuffer && (millerSymbol === ']' || millerSymbol === '}')) {
+        mcd.miller.nextMatch();
         return;
       }
       if (isJumpSearchChar(ev, { searchActive: mcd.searchBuffer.length > 0 })) {
@@ -2427,6 +2985,7 @@ export class MdirApp {
       }
       this.mcdState = null;
       this.screen = 'files';
+      if (this.ws?.entries) this.rebuildVisibleEntries();
       return;
     }
 
@@ -2579,10 +3138,6 @@ export class MdirApp {
       mcd.searchBuffer = '';
       mcd.searchOriginCursor = null;
       mcd.statusMessage = '';
-      if (this.platform === 'win32' && mcd.scheme === 'local' && (mcd.rows[mcd.cursor]?.depth ?? -1) === 0) {
-        await this.openMcdDriveMenu(mcd);
-        return;
-      }
       if (ev.shift || ev.ctrl || ev.alt) {
         const { layout, viewport } = getMcdViewport();
         const target = findMcdDiagonalTarget(mcd.rows, mcd.cursor, layout, viewport, 'up');
@@ -2614,10 +3169,6 @@ export class MdirApp {
         if (nextScrollX === 0 || (cx0 - nextScrollX >= 1 && cx1 - nextScrollX <= this.renderer.width - 1)) {
           mcd.manualScrollX = false;
         }
-        return;
-      }
-      if (this.platform === 'win32' && mcd.scheme === 'local' && (mcd.rows[mcd.cursor]?.depth ?? -1) === 0) {
-        await this.openMcdDriveMenu(mcd);
         return;
       }
       await moveMcdCursorTo(moveParent(mcd.rows, mcd.cursor));
@@ -2751,6 +3302,7 @@ export class MdirApp {
       const prevPath = mcd.rows[mcd.cursor]?.node.path ?? mcd.rootPath;
       mcd.showHidden = !mcd.showHidden;
       this.store.setConfig({ ...this.config, showHidden: mcd.showHidden });
+      if (this.ws?.entries) this.rebuildVisibleEntries();
       const baseRows = mcd.allRows ?? mcd.rows;
       mcd.rows = filterSpatialRows(baseRows, {
         showHidden: mcd.showHidden,
@@ -2759,7 +3311,6 @@ export class MdirApp {
       });
       const best = findBestNodeForPath(mcd.rows, prevPath, this.platform);
       mcd.cursor = best.index;
-      mcd.statusMessage = mcd.showHidden ? '숨김/시스템 폴더 표시' : '숨김/시스템 폴더 숨김';
       return;
     }
     if (cmdLetter === 'r') {
@@ -2789,6 +3340,17 @@ export class MdirApp {
       mcd.scanning = false;
       return;
     }
+    const mcdSymbol = resolveSymbolKey(ev);
+    if (!ev.ctrl && !ev.alt && !ev.meta && mcd.searchBuffer && (mcdSymbol === '[' || mcdSymbol === '{')) {
+      const idx = jumpSearchMap(mcd.rows, mcd.searchBuffer, mcd.cursor, { direction: -1 });
+      if (idx >= 0) await moveMcdCursorTo(idx);
+      return;
+    }
+    if (!ev.ctrl && !ev.alt && !ev.meta && mcd.searchBuffer && (mcdSymbol === ']' || mcdSymbol === '}')) {
+      const idx = jumpSearchMap(mcd.rows, mcd.searchBuffer, mcd.cursor, { direction: 1 });
+      if (idx >= 0) await moveMcdCursorTo(idx);
+      return;
+    }
     if (cmdLetter === 'l' && mcd.searchBuffer) {
       const idx = jumpSearchMap(mcd.rows, mcd.searchBuffer, mcd.cursor);
       if (idx >= 0) await moveMcdCursorTo(idx);
@@ -2812,7 +3374,7 @@ export class MdirApp {
 
       this.modal = {
         type: 'confirm',
-        title: 'MCD 폴더 삭제 확인',
+        title: 'Delete',
         lines: [
           targetPath,
           nonEmpty ? '하위 항목이 모두 영구 삭제됩니다. 삭제할까요?' : '빈 폴더를 삭제할까요?',
@@ -2855,7 +3417,8 @@ export class MdirApp {
       if (!curNode || curNode.kind === 'ellipsis') return;
       const parentPath = curNode.path;
       this.openInputModal({
-        title: 'MCD 새 폴더 만들기',
+        title: 'Make Directory',
+        titleHotkey: 'K',
         prompt: `${parentPath} 아래 폴더 이름:`,
         initialValue: '',
         onConfirm: async rawName => {
@@ -2897,17 +3460,24 @@ export class MdirApp {
         mcd.searchOriginCursor = mcd.cursor;
       }
       mcd.searchBuffer += ev.key;
-      const idx = jumpSearchMap(mcd.rows, mcd.searchBuffer, -1);
+      const origin = Number.isInteger(mcd.searchOriginCursor) ? mcd.searchOriginCursor : mcd.cursor;
+      const idx = jumpSearchMap(mcd.rows, mcd.searchBuffer, origin);
       if (idx >= 0) await moveMcdCursorTo(idx);
       return;
     }
     if (ev.key === 'backspace' && mcd.searchBuffer) {
       mcd.searchBuffer = Array.from(mcd.searchBuffer).slice(0, -1).join('');
-      if (!mcd.searchBuffer) mcd.searchOriginCursor = null;
+      if (!mcd.searchBuffer) {
+        mcd.searchOriginCursor = null;
+      } else {
+        const origin = Number.isInteger(mcd.searchOriginCursor) ? mcd.searchOriginCursor : mcd.cursor;
+        const idx = jumpSearchMap(mcd.rows, mcd.searchBuffer, origin);
+        if (idx >= 0) await moveMcdCursorTo(idx);
+      }
     }
   }
 
-  async openDriveMenu({ title = '드라이브 선택 (Any+D)', currentLetter = '', onSelectDrive = null } = {}) {
+  async openDriveMenu({ title = 'Drive', titleHotkey = 'D', currentLetter = '', onSelectDrive = null } = {}) {
     let drives = this.driveCache.cached.filter(d => d.ready !== false);
     if (!drives.length && this.platform === 'win32') {
       await this.driveCache.refresh().catch(() => {});
@@ -2926,14 +3496,20 @@ export class MdirApp {
     this.modal = {
       type: 'menu',
       title,
-      items: drives.map(drv => ({
-        hotkey: drv.letter.toUpperCase(),
-        label: drv.label ? `${drv.letter}:\\  [${drv.label}]` : `${drv.letter}:\\`,
-        detail: drv.totalBytes > 0
-          ? `${formatByteSize(drv.freeBytes)} free / ${formatByteSize(drv.totalBytes)}`
-          : '',
-        drive: drv,
-      })),
+      titleHotkey,
+      items: drives.map(drv => {
+        const media = typeof drv.mediaType === 'string' && drv.mediaType.trim()
+          ? ` ${drv.mediaType.trim().toUpperCase().padEnd(3)}`
+          : '';
+        return {
+          hotkey: drv.letter.toUpperCase(),
+          label: drv.label ? `${drv.letter}:\\${media}  [${drv.label}]` : `${drv.letter}:\\${media}`,
+          detail: drv.totalBytes > 0
+            ? `${formatByteSize(drv.freeBytes)} free / ${formatByteSize(drv.totalBytes)}`
+            : '',
+          drive: drv,
+        };
+      }),
       cursor: initialCursor,
       onSelect: async item => {
         const drv = item?.drive;
@@ -2955,7 +3531,8 @@ export class MdirApp {
   async openMcdDriveMenu(mcd) {
     const curLetter = (mcd.rootPath?.[0] || '').toUpperCase();
     await this.openDriveMenu({
-      title: '드라이브 선택 (MCD)',
+      title: 'Drive (MCD)',
+      titleHotkey: 'D',
       currentLetter: curLetter,
       onSelectDrive: async (drv, startPath, cur) => {
         if (drv.letter.toUpperCase() === cur) return;
@@ -3007,10 +3584,11 @@ export class MdirApp {
 
   // ==================== MODALS ====================
 
-  openDirPicker({ mode, title, initialPath, onConfirm }) {
+  openDirPicker({ mode, title, titleHotkey = '', initialPath, onConfirm }) {
     const ctrl = new DirPickerController({
       mode,
       title,
+      titleHotkey,
       initialPath,
       visitedHistory: this.store.dualHistory.visited,
       operationHistory: this.store.dualHistory.operation,
@@ -3024,12 +3602,15 @@ export class MdirApp {
     this.modal = { type: 'dir-picker', ctrl, onConfirm };
   }
 
-  openInputModal({ title, prompt, initialValue = '', onConfirm, onCancel }) {
+  openInputModal({ title, titleHotkey = '', prompt, initialValue = '', checkbox = null, onConfirm, onCancel }) {
     this.modal = {
       type: 'input',
       title,
+      titleHotkey,
       prompt,
       editor: new TextEditorBuffer(initialValue, { multiline: false }),
+      checkbox: checkbox ? { label: checkbox.label ?? '', checked: Boolean(checkbox.checked) } : null,
+      focus: 'input',
       onConfirm,
       onCancel,
     };
@@ -3062,7 +3643,8 @@ export class MdirApp {
     };
     const askName = ({ type, directory, targetPath, initialValue }) => {
       this.openInputModal({
-        title: '새 링크 만들기',
+        title: 'New Link',
+        titleHotkey: 'L',
         prompt: '링크 이름:',
         initialValue,
         onConfirm: async name => {
@@ -3089,6 +3671,7 @@ export class MdirApp {
     };
     const pickFolder = (title, onConfirm) => this.openDirPicker({
       title,
+      titleHotkey: 'L',
       initialPath: currentDir,
       onConfirm: value => {
         if (!value) return;
@@ -3099,14 +3682,15 @@ export class MdirApp {
         }
       },
     });
-    const linkToCursor = type => pickFolder('링크 생성 위치 선택', directory => {
+    const linkToCursor = type => pickFolder('Select Link Directory', directory => {
       askName({
         type, directory, targetPath: cur.path,
         initialValue: this.#sameEntryPath(directory, currentDir) ? `${cur.name}.link` : cur.name,
       });
     });
     const linkToPath = (type, prompt) => this.openInputModal({
-      title: '링크 대상 입력',
+      title: 'Link Target',
+      titleHotkey: 'L',
       prompt,
       onConfirm: value => {
         if (!value) return;
@@ -3124,7 +3708,8 @@ export class MdirApp {
 
     if (cur?.kind === 'symlink') {
       add(`링크 대상 수정 (현재: ${cur.linkTarget ?? '알 수 없음'})`, () => this.openInputModal({
-        title: '링크 대상 수정',
+        title: 'Edit Link Target',
+        titleHotkey: 'L',
         prompt: '새 대상 경로:',
         initialValue: cur.linkTarget ?? '',
         onConfirm: async newTarget => {
@@ -3150,12 +3735,12 @@ export class MdirApp {
     }
     add('현재 폴더에 새 심볼릭 링크 만들기', () => linkToPath('symlink', '대상 경로:'));
     if (windows) {
-      add('현재 폴더에 새 정션(Junction) 만들기', () => pickFolder('정션 대상 폴더 선택', targetPath => {
+      add('현재 폴더에 새 정션(Junction) 만들기', () => pickFolder('Select Junction Target', targetPath => {
         askName({ type: 'junction', directory: currentDir, targetPath, initialValue: paths.basename(targetPath) });
       }));
     }
     add('현재 폴더에 새 하드링크 만들기', () => linkToPath('hardlink', '대상 파일 경로:'));
-    this.modal = { type: 'menu', title: '링크 메뉴 (Any+L)', items, cursor: 0, onSelect: item => item.run() };
+    this.modal = { type: 'menu', title: 'Link', titleHotkey: 'L', items, cursor: 0, onSelect: item => item.run() };
   }
 
   openSortMenu() {
@@ -3169,7 +3754,8 @@ export class MdirApp {
     ];
     this.modal = {
       type: 'menu',
-      title: '정렬 기준 선택 (Any+S)',
+      title: 'Sort',
+      titleHotkey: 'S',
       items: modes,
       cursor: 0,
       onSelect: item => {
@@ -3235,7 +3821,8 @@ export class MdirApp {
 
     this.modal = {
       type: 'menu',
-      title: '압축 / 해제 메뉴 (Any+A)',
+      title: 'Archive',
+      titleHotkey: 'A',
       items,
       cursor: 0,
       onSelect: async item => {
@@ -3244,7 +3831,8 @@ export class MdirApp {
         else if (item.action === 'extract-to') {
           this.openDirPicker({
             mode: 'extract',
-            title: '압축 해제 대상 경로',
+            title: 'Extract Archive',
+            titleHotkey: 'A',
             initialPath: this.ws.location.path,
             onConfirm: async dest => {
               if (dest) await this.extractArchive(cur, localLocation(dest, this.platform));
@@ -3256,25 +3844,51 @@ export class MdirApp {
           const fmt = item.action === 'create-zip' ? 'zip' : 'tar.gz';
           const defaultName = `${targets[0].name}.${fmt}`;
           this.openInputModal({
-            title: `새 ${fmt.toUpperCase()} 압축 생성`,
+            title: `Create ${fmt.toUpperCase()} Archive`,
+            titleHotkey: 'A',
             prompt: '생성할 압축 파일 이름:',
             initialValue: defaultName,
             onConfirm: async archiveName => {
               if (!archiveName) return;
+              let aborted = false;
               try {
                 const archiveLoc = localLocation(path.join(this.ws.location.path, archiveName), this.platform);
-                await runArchiveOperation(this.registry, {
-                  operation: 'archive-add',
-                  archive: archiveLoc,
-                  format: fmt,
-                  items: targets.map(entry => ({ entry, source: localLocation(entry.path, this.platform) })),
-                  onConflict: () => Promise.resolve('overwrite'),
-                  onConfirm: () => Promise.resolve(true),
+                await this.#withBusyProgressModal({
+                  title: `Create ${fmt.toUpperCase()}`,
+                  titleHotkey: 'A',
+                  item: archiveName,
+                  statsText: '압축 파일 생성 중...',
+                }, async ({ signal, modal }) => {
+                  try {
+                    await runArchiveOperation(this.registry, {
+                      operation: 'archive-add',
+                      archive: archiveLoc,
+                      format: fmt,
+                      items: targets.map(entry => ({ entry, source: localLocation(entry.path, this.platform) })),
+                      signal,
+                      onProgress: p => {
+                        if (this.modal !== modal || !p) return;
+                        if (p.currentFile) modal.item = p.currentFile;
+                        if (p.bytesTotal > 0) {
+                          modal.indeterminate = false;
+                          modal.done = p.bytesDone ?? modal.done;
+                          modal.total = p.bytesTotal;
+                          modal.statsText = null;
+                        }
+                        this.requestRender();
+                      },
+                      onConflict: () => Promise.resolve('overwrite'),
+                      onConfirm: () => Promise.resolve(true),
+                    });
+                    await this.loadLocation(this.ws.location, { selectPath: archiveLoc.path });
+                  } catch (err) {
+                    if (signal?.aborted) aborted = true;
+                    throw err;
+                  }
                 });
-                await this.loadLocation(this.ws.location, { selectPath: archiveLoc.path });
                 this.setStatus(`압축 생성 완료: ${archiveName}`);
               } catch (err) {
-                this.setStatus(`압축 생성 실패: ${err.message}`);
+                this.setStatus(aborted ? '압축 생성 취소됨' : `압축 생성 실패: ${err.message}`);
               }
             },
           });
@@ -3284,25 +3898,53 @@ export class MdirApp {
   }
 
   async extractArchive(entry, destLoc) {
+    let aborted = false;
     try {
-      const mount = await this.archiveVfs.mount(localLocation(entry.path, this.platform));
-      await runArchiveOperation(this.registry, {
-        operation: 'archive-extract',
-        archive: mount.root,
-        destination: destLoc,
-        all: true,
-        items: [],
-        onConflict: () => Promise.resolve('overwrite'),
-        onConfirm: () => Promise.resolve(true),
+      await this.#withBusyProgressModal({
+        title: 'Extract',
+        titleHotkey: 'E',
+        item: entry.name,
+        statsText: '압축 파일 여는 중...',
+      }, async ({ signal, modal }) => {
+        try {
+          const mount = await this.archiveVfs.mount(localLocation(entry.path, this.platform), { signal });
+          signal?.throwIfAborted();
+          modal.statsText = '압축 해제 중...';
+          this.requestRender();
+          await runArchiveOperation(this.registry, {
+            operation: 'archive-extract',
+            archive: mount.root,
+            destination: destLoc,
+            all: true,
+            items: [],
+            signal,
+            onProgress: p => {
+              if (this.modal !== modal || !p) return;
+              if (p.currentFile) modal.item = p.currentFile;
+              if (p.bytesTotal > 0) {
+                modal.indeterminate = false;
+                modal.done = p.bytesDone ?? modal.done;
+                modal.total = p.bytesTotal;
+                modal.statsText = null;
+              }
+              this.requestRender();
+            },
+            onConflict: () => Promise.resolve('overwrite'),
+            onConfirm: () => Promise.resolve(true),
+          });
+          await this.loadLocation(this.ws.location);
+        } catch (err) {
+          if (signal?.aborted) aborted = true;
+          throw err;
+        }
       });
-      await this.loadLocation(this.ws.location);
       this.setStatus(`압축 해제 완료: ${entry.name}`);
     } catch (err) {
-      this.setStatus(`압축 해제 실패: ${err.message}`);
+      this.setStatus(aborted ? '압축 해제 취소됨' : `압축 해제 실패: ${err.message}`);
     }
   }
 
-  openBookmarksMenu({ caller = 'main', onSelect = null } = {}) {
+  openBookmarksMenu({ caller = 'main', onSelect = null, onCancel = null } = {}) {
     const items = buildBookmarkMenuItems({
       workspaces: this.workspaces,
       qcd: this.config.qcd,
@@ -3310,7 +3952,8 @@ export class MdirApp {
     });
     this.modal = {
       type: 'menu',
-      title: '북마크 작업공간 (Any+B / F11)',
+      title: 'Bookmarks',
+      titleHotkey: 'B',
       items,
       cursor: 0,
       onSelect: async item => {
@@ -3320,61 +3963,152 @@ export class MdirApp {
         }
         await this.handleWorkspaceSlot(String(item.slotIndex));
       },
+      onCancel,
     };
   }
 
-  openJobMenu() {
+  #getJobTargetContext() {
     const selected = this.visibleEntries.filter(e => selectable(e) && this.ws.selection.has(e.path));
     const cur = this.visibleEntries[this.ws.cursor];
-    const { target, items: targetItems } = detectJobTarget(selected, selectable(cur) ? cur : null);
-    const jobs = filterJobsForTarget(this.config.jobs, target);
-    if (!jobs.length) {
-      this.setStatus('현재 선택 대상에 맞는 Job이 없습니다.');
-      return;
-    }
-    const dialect = this.ws.location.scheme === 'sftp' ? 'posix' : this.shell.dialect;
-    this.modal = {
-      type: 'menu',
-      title: `Job 메뉴 (${target}) · Any+J`,
-      items: jobs.map((j, i) => ({ hotkey: String(i + 1), label: j.name, detail: j.template, job: j })),
-      cursor: 0,
-      onSelect: item => {
-        const expanded = expandCommandTemplate(item.job.template, {
-          file: targetItems[0]?.name || '',
-          files: targetItems.map(t => t.name),
-          dir: targetItems[0]?.name || '.',
-          dialect,
-        });
-        if (item.job.mode === 'confirm') {
-          this.openCommandConfirm(expanded.command);
-        } else {
-          this.cmdline.prefill(expanded.command, expanded.cursorOffset, { focus: true });
-        }
-      },
-    };
+    const { items: targetItems } = detectJobTarget(selected, selectable(cur) ? cur : null);
+    const dialect = this.ws.location?.scheme === 'sftp' ? 'posix' : this.shell.dialect;
+    let targetSummary = '';
+    if (selected.length > 1) targetSummary = `${selected.length}개 선택`;
+    else if (targetItems.length === 1) targetSummary = targetItems[0].name;
+    return { targetItems, targetSummary, dialect };
   }
 
-  openMyMenu() {
-    const entries = this.config.myMenu ?? [];
-    if (!entries.length) {
-      this.setStatus('등록된 mY menu 항목이 없습니다.');
+  #buildJobMenuItems(folder, targetItems) {
+    const listing = listJobMenuEntries(this.config.jobs ?? [], this.config.jobFolders ?? [], folder, targetItems);
+    const items = [];
+    if (listing.parentFolder !== null) {
+      items.push({ kind: 'parent', name: '..', path: listing.parentFolder });
+    }
+    for (const f of listing.folders) {
+      items.push({ kind: 'folder', name: f.name, path: f.path });
+    }
+    listing.jobs.forEach((job, i) => {
+      items.push({
+        kind: 'job',
+        hotkey: i < 9 ? String(i + 1) : '',
+        id: job.id,
+        name: job.name,
+        folder: job.folder,
+        template: job.template,
+        canRunNow: job.analysis.canRunNow,
+        analysis: job.analysis,
+        job,
+      });
+    });
+    return { currentFolder: listing.currentFolder, parentFolder: listing.parentFolder, items };
+  }
+
+  #expandJobItem(item, targetItems, dialect) {
+    return expandCommandTemplate(item.template, {
+      file: targetItems[0]?.name || '',
+      files: targetItems.map(t => t.name),
+      dir: targetItems[0]?.name || '.',
+      dialect,
+    });
+  }
+
+  #saveJobToConfig({ name, template, folder = '' }) {
+    const trimmedName = String(name ?? '').trim();
+    const trimmedTemplate = String(template ?? '').trim();
+    if (!trimmedName || !trimmedTemplate) return null;
+    let targetFolder = normalizeJobFolder(folder);
+    let finalName = trimmedName;
+    if (trimmedName.includes('/')) {
+      const parts = trimmedName.split('/').map(s => s.trim()).filter(Boolean);
+      if (parts.length > 1) {
+        finalName = parts.pop();
+        const sub = normalizeJobFolder(parts.join('/'));
+        targetFolder = targetFolder ? normalizeJobFolder(`${targetFolder}/${sub}`) : sub;
+      }
+    }
+    const id = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const nextJob = { id, name: finalName, folder: targetFolder, template: trimmedTemplate };
+    const nextJobs = [...(this.config.jobs ?? []), nextJob];
+    const folderSet = new Set(this.config.jobFolders ?? []);
+    if (targetFolder) folderSet.add(targetFolder);
+    this.store.setConfig({ ...this.config, jobs: nextJobs, jobFolders: [...folderSet] });
+    return nextJob;
+  }
+
+  #createJobFolderInConfig(folderPath) {
+    const norm = normalizeJobFolder(folderPath);
+    if (!norm) return '';
+    const folderSet = new Set(this.config.jobFolders ?? []);
+    folderSet.add(norm);
+    this.store.setConfig({ ...this.config, jobFolders: [...folderSet] });
+    return norm;
+  }
+
+  #deleteJobOrFolderFromConfig(item) {
+    if (!item) return;
+    if (item.kind === 'job') {
+      const nextJobs = (this.config.jobs ?? []).filter(j => j.id !== item.id);
+      this.store.setConfig({ ...this.config, jobs: nextJobs });
       return;
     }
-    this.modal = {
-      type: 'menu',
-      title: 'mY menu · 전역 명령 템플릿 (Any+Y)',
-      items: entries.map((m, i) => ({ hotkey: String(i + 1), label: m.name, detail: m.template, entry: m })),
-      cursor: 0,
-      onSelect: item => {
-        const expanded = expandCommandTemplate(item.entry.template, {
-          dialect: this.ws.location.scheme === 'sftp' ? 'posix' : this.shell.dialect,
-        });
-        if (item.entry.mode === 'confirm') {
-          this.openCommandConfirm(expanded.command);
-        } else {
-          this.cmdline.prefill(expanded.command, expanded.cursorOffset, { focus: true });
+    if (item.kind === 'folder') {
+      const prefix = `${item.path}/`;
+      const nextJobs = (this.config.jobs ?? []).filter(j => {
+        const f = normalizeJobFolder(j.folder || '');
+        return f !== item.path && !f.startsWith(prefix);
+      });
+      const nextFolders = (this.config.jobFolders ?? []).filter(f => {
+        const norm = normalizeJobFolder(f);
+        return norm !== item.path && !norm.startsWith(prefix);
+      });
+      this.store.setConfig({ ...this.config, jobs: nextJobs, jobFolders: nextFolders });
+    }
+  }
+
+  openSaveJobFromCmdlineModal({ folder = '', returnFocusToCmdline = false, reopenJobMenu = false } = {}) {
+    const cmdText = this.cmdline.text.trim();
+    if (!cmdText) {
+      this.setStatus('저장할 명령줄 내용이 없습니다.');
+      if (reopenJobMenu) this.openJobMenu({ returnFocusToCmdline, folder });
+      return;
+    }
+    const targetFolder = normalizeJobFolder(folder);
+    const folderHint = targetFolder ? ` (폴더: /${targetFolder})` : ' (폴더/이름 형식으로 폴더 지정 가능)';
+    this.openInputModal({
+      title: 'Save to My Job Templates',
+      titleHotkey: 'J',
+      prompt: `저장할 이름 입력${folderHint}: ${cmdText}`,
+      initialValue: '',
+      onConfirm: name => {
+        const saved = this.#saveJobToConfig({ name, template: cmdText, folder: targetFolder });
+        if (saved) {
+          this.setStatus(`My Job Templates에 '${saved.name}' 저장됨`);
         }
+        if (reopenJobMenu) this.openJobMenu({ returnFocusToCmdline, folder: saved?.folder ?? targetFolder });
+        else if (returnFocusToCmdline) this.cmdline.focus();
       },
+      onCancel: () => {
+        if (reopenJobMenu) this.openJobMenu({ returnFocusToCmdline, folder: targetFolder });
+        else if (returnFocusToCmdline) this.cmdline.focus();
+      },
+    });
+  }
+
+  openJobMenu({ returnFocusToCmdline = false, folder = '' } = {}) {
+    const { targetItems, targetSummary, dialect } = this.#getJobTargetContext();
+    const { currentFolder, parentFolder, items } = this.#buildJobMenuItems(folder, targetItems);
+    this.modal = {
+      type: 'job-menu',
+      currentFolder,
+      parentFolder,
+      items,
+      cursor: 0,
+      targetItems,
+      targetSummary,
+      dialect,
+      hasCmdText: Boolean(this.cmdline.text.trim()),
+      returnFocusToCmdline,
+      onCancel: returnFocusToCmdline ? () => { this.cmdline.focus(); } : undefined,
     };
   }
 
@@ -3405,16 +4139,205 @@ export class MdirApp {
     this.modal = { type: 'cmd-confirm', command, cwd, cwdLabel, focus: 0 };
   }
 
-  async executeCommandDirect(command, cwd) {
-    this.store.recordCommand(command);
-    this.cmdline.setHistory(this.store.commandHistory.entries);
-    this.cmdline.clear();
-    this.cmdline.blur();
+  async loadCommandHistory() {
+    if (this.shell?.dialect === 'cmd') {
+      return [...(this.store?.commandHistory?.entries ?? [])];
+    }
+    const entries = await readShellHistory({
+      shell: this.shell,
+      env: this.env,
+      platform: this.platform,
+    });
+    return entries ?? [...(this.store?.commandHistory?.entries ?? [])];
+  }
 
+  async refreshCommandHistory() {
+    const entries = await this.loadCommandHistory();
+    this.cmdline.setHistory(entries);
+    return entries;
+  }
+
+  async recordShellCommand(command) {
+    if (this.shell?.dialect === 'cmd') {
+      this.store?.recordCommand(command);
+    } else {
+      await appendShellHistory(command, {
+        shell: this.shell,
+        env: this.env,
+        platform: this.platform,
+      });
+    }
+    await this.refreshCommandHistory();
+  }
+
+  openCommandLineHelpModal() {
+    this.modal = {
+      type: 'menu',
+      title: 'Command Help',
+      width: 68,
+      readOnly: true,
+      hint: 'Esc / Enter 닫기',
+      items: [
+        { label: 'Enter', detail: '명령 실행 확인 (줄 끝 \\ 는 줄바꿈)' },
+        { label: 'Shift/Alt/Ctrl+Enter', detail: '줄바꿈 (멀티라인 입력)' },
+        { label: 'F3 / Ctrl·Alt+H / Any+↑↓', detail: '명령 히스토리 목록 열기' },
+        { label: 'F4 / Ctrl·Alt+J', detail: 'My Job Templates 열기' },
+        { label: 'F5', detail: '명령 · 파일/폴더 선택 (자동완성)' },
+        { label: '↑ / ↓', detail: '이전 · 다음 히스토리 탐색' },
+        { label: 'Ctrl·Alt+G', detail: '경로 선택기(Dir Picker) 경로 삽입' },
+        { label: 'F10 / Ctrl·Alt+T · F11 / Ctrl·Alt+B', detail: 'Tree(MCD) / 북마크 경로 삽입' },
+        { label: 'Ctrl·Alt+S', detail: '현재 명령줄을 My Job Templates에 저장' },
+        { label: 'Ctrl·Alt+U', detail: '입력줄 비우기' },
+        { label: 'Tab', detail: '파일 목록으로 전환 (입력 내용 유지)' },
+        { label: 'Esc', detail: '입력줄 비우고 파일 목록으로 복귀' },
+        { label: 'F12 / Ctrl·Alt+Q', detail: '종료' },
+      ],
+      cursor: 0,
+      onCancel: () => {
+        this.cmdline.focus();
+      },
+    };
+  }
+
+  async openCommandHistoryModal({ returnFocusToCmdline = false } = {}) {
+    const entries = await this.refreshCommandHistory();
+    if (!entries.length) {
+      this.setStatus('표시할 셸 명령 히스토리가 없습니다.');
+      return;
+    }
+    const ordered = entries.slice(0, 100).reverse();
+    const items = ordered.map((cmd, idx) => {
+      const fromBottom = ordered.length - idx;
+      return {
+        hotkey: fromBottom <= 9 ? String(fromBottom) : undefined,
+        label: cmd.replace(/\r?\n/g, ' ↵ '),
+        command: cmd,
+      };
+    });
+    this.modal = {
+      type: 'menu',
+      title: 'History',
+      titleHotkey: 'H',
+      items,
+      cursor: items.length - 1,
+      onSelect: item => {
+        if (!item?.command) return;
+        this.cmdline.prefill(item.command, null, { focus: true });
+      },
+      onCancel: () => {
+        if (returnFocusToCmdline) this.cmdline.focus();
+      },
+    };
+  }
+
+  async triggerCommandCompletion() {
+    const isSftp = this.ws.location?.scheme === 'sftp';
+    const dialect = isSftp ? 'posix' : (this.shell?.dialect ?? 'posix');
+    const platform = isSftp ? 'linux' : this.platform;
+    const caseInsensitive = platform === 'win32' || platform === 'darwin';
+    const ctx = parseCompletionContext(this.cmdline.text, this.cmdline.getCursorOffset(), { platform, dialect });
+
+    let allItems = [];
+    if (ctx.mode === 'command') {
+      if (isSftp && this.sftpVfs?.execCommand) {
+        try {
+          let out = '';
+          await this.sftpVfs.execCommand(
+            this.ws.location.rootId,
+            this.ws.location.path,
+            'IFS=:; for d in $PATH; do [ -d "$d" ] && ls -1 "$d" 2>/dev/null; done | sort -u',
+            { onStdout: chunk => { out += String(chunk); } },
+          );
+          const names = [...new Set(out.split(/\r?\n/).map(s => s.trim()).filter(Boolean))];
+          allItems = names.map(name => ({ value: name, label: name, kind: 'command', detail: 'cmd' }));
+        } catch {
+          allItems = [];
+        }
+      }
+      if (!allItems.length) {
+        allItems = await listPathExecutables({
+          env: isSftp ? { PATH: '' } : this.env,
+          platform,
+          dialect,
+        });
+      }
+    } else {
+      let cwd = this.startPath;
+      let remoteListFn = null;
+      if (this.ws.location?.scheme === 'local') {
+        cwd = this.ws.location.path;
+      } else if (this.ws.location?.scheme === 'archive') {
+        cwd = path.dirname(this.ws.archiveSession?.hostFilePath || this.startPath);
+      } else if (isSftp) {
+        cwd = this.ws.location.path;
+        remoteListFn = async targetDir => {
+          const list = await this.registry.list({ ...this.ws.location, path: targetDir });
+          return (list ?? []).map(e => ({ name: e.name, isDir: e.kind === 'directory' }));
+        };
+      }
+      allItems = await listPathCandidates(ctx.dirPart, {
+        cwd,
+        platform,
+        dialect,
+        remoteListFn,
+      });
+    }
+
+    const matches = filterCompletionCandidates(allItems, ctx.prefix, { caseInsensitive });
+    if (!matches.length) {
+      this.setStatus('일치하는 자동완성 후보가 없습니다.');
+      return;
+    }
+
+    const applyItem = item => {
+      const replacement = formatCompletedToken(item, ctx, { dialect, platform });
+      this.cmdline.replaceRange(ctx.tokenStart, ctx.tokenEnd, replacement);
+      this.cmdline.focus();
+    };
+
+    if (matches.length === 1) {
+      applyItem(matches[0]);
+      return;
+    }
+
+    const prefixOnly = matches.filter(it => {
+      const a = caseInsensitive ? it.value.toLowerCase() : it.value;
+      const b = caseInsensitive ? ctx.prefix.toLowerCase() : ctx.prefix;
+      return a.startsWith(b);
+    });
+    const lcp = prefixOnly.length > 1 ? longestCommonPrefix(prefixOnly.map(i => i.value), { caseInsensitive }) : '';
+    const initialQuery = lcp.length > ctx.prefix.length ? lcp : ctx.prefix;
+    const initialItems = initialQuery !== ctx.prefix
+      ? filterCompletionCandidates(allItems, initialQuery, { caseInsensitive })
+      : matches;
+
+    this.modal = {
+      type: 'completion',
+      title: ctx.mode === 'command' ? 'Select Command' : 'Select File / Folder',
+      context: ctx,
+      dialect,
+      platform,
+      caseInsensitive,
+      allItems,
+      items: initialItems,
+      editor: new TextEditorBuffer(initialQuery, { multiline: false }),
+      cursor: 0,
+      onSelect: applyItem,
+      onCancel: () => {
+        this.cmdline.focus();
+      },
+    };
+  }
+
+  async executeCommandDirect(command, cwd) {
     if (this.ws.location.scheme === 'sftp') {
       await this.executeCommandPopup(command, cwd);
       return;
     }
+
+    await this.recordShellCommand(command);
+    this.cmdline.clear();
+    this.cmdline.blur();
 
     // Suspend alt screen & raw input for full native terminal experience (Spec 6 R6 / D6)
     await this.input?.suspend();
@@ -3439,8 +4362,7 @@ export class MdirApp {
   }
 
   async executeCommandPopup(command, cwd) {
-    this.store.recordCommand(command);
-    this.cmdline.setHistory(this.store.commandHistory.entries);
+    await this.recordShellCommand(command);
     this.cmdline.clear();
     this.cmdline.blur();
 
@@ -3507,8 +4429,38 @@ export class MdirApp {
     const m = this.modal;
     if (!m) return;
 
+    if (m.type === 'intro') {
+      this.closeIntroModal();
+      return;
+    }
+
     if (m.type === 'pulldown') {
       const res = handlePulldownMenuKey(m, ev);
+      if (res.type === 'help' && res.item) {
+        const savedMenu = m;
+        const item = res.item;
+        const helpItems = [
+          { label: `기능: ${item.label}` },
+          { label: `단축키: ${item.shortcut || '없음'}` },
+          { label: item.description || '설명이 등록되지 않은 기능입니다.' },
+        ];
+        if (item.disabled && item.disabledReason) {
+          helpItems.push({ label: `비활성 사유: ${item.disabledReason}` });
+        }
+        this.modal = {
+          type: 'menu',
+          title: item.enTitle || 'Help',
+          titleHotkey: item.hotkeyChar || '',
+          readOnly: true,
+          hint: 'Esc / Enter 돌아가기',
+          items: helpItems,
+          cursor: 0,
+          onCancel: () => {
+            this.modal = savedMenu;
+          },
+        };
+        return;
+      }
       if (res.type === 'close' || res.type === 'select') this.modal = null;
       if (res.type === 'select') {
         if (res.item.disabled) {
@@ -3627,24 +4579,269 @@ export class MdirApp {
       }
       if (ev.key === 'enter') {
         const val = m.editor.getText().trim();
+        const checked = Boolean(m.checkbox?.checked);
         const cb = m.onConfirm;
         this.modal = null;
-        await cb?.(val);
+        await cb?.(val, { checked });
         return;
+      }
+      if (m.checkbox) {
+        if (ev.key === 'tab' || ev.key === 'up' || ev.key === 'down') {
+          m.focus = m.focus === 'checkbox' ? 'input' : 'checkbox';
+          return;
+        }
+        if (m.focus === 'checkbox') {
+          if (ev.key === 'space' || ev.key === ' ' || ev.key === 'left' || ev.key === 'right') {
+            m.checkbox.checked = !m.checkbox.checked;
+          }
+          return;
+        }
       }
       m.editor.handleKey(ev);
       return;
     }
 
-    if (m.type === 'menu') {
+    if (m.type === 'completion') {
+      const len = m.items.length;
+      const pageStep = Math.max(1, Math.min(12, (this.renderer?.height ?? 24) - 9));
       if (ev.key === 'escape') {
         const cb = m.onCancel;
         this.modal = null;
         await cb?.();
         return;
       }
-      if (ev.key === 'up') { m.cursor = (m.cursor - 1 + m.items.length) % Math.max(1, m.items.length); return; }
-      if (ev.key === 'down') { m.cursor = (m.cursor + 1) % Math.max(1, m.items.length); return; }
+      if (ev.key === 'up' || (ev.ctrl && ev.key === 'p')) {
+        if (len > 0) m.cursor = (m.cursor - 1 + len) % len;
+        return;
+      }
+      if (ev.key === 'down' || (ev.ctrl && ev.key === 'n')) {
+        if (len > 0) m.cursor = (m.cursor + 1) % len;
+        return;
+      }
+      if (ev.key === 'pageup') {
+        if (len > 0) m.cursor = Math.max(0, m.cursor - pageStep);
+        return;
+      }
+      if (ev.key === 'pagedown') {
+        if (len > 0) m.cursor = Math.min(len - 1, m.cursor + pageStep);
+        return;
+      }
+      if (ev.key === 'home' && !ev.shift && !ev.ctrl && !ev.alt) {
+        if (len > 0) m.cursor = 0;
+        return;
+      }
+      if (ev.key === 'end' && !ev.shift && !ev.ctrl && !ev.alt) {
+        if (len > 0) m.cursor = len - 1;
+        return;
+      }
+      if (ev.key === 'enter') {
+        const selected = m.items[m.cursor];
+        if (!selected) return;
+        const cb = m.onSelect;
+        this.modal = null;
+        await cb?.(selected);
+        return;
+      }
+      if (ev.key === 'tab' && !ev.ctrl && !ev.alt) {
+        if (len === 1) {
+          const selected = m.items[0];
+          const cb = m.onSelect;
+          this.modal = null;
+          await cb?.(selected);
+          return;
+        }
+        if (len > 1) {
+          const q = m.editor.getText();
+          const prefixOnly = m.items.filter(it => {
+            const a = m.caseInsensitive ? it.value.toLowerCase() : it.value;
+            const b = m.caseInsensitive ? q.toLowerCase() : q;
+            return a.startsWith(b);
+          });
+          const lcp = prefixOnly.length > 1
+            ? longestCommonPrefix(prefixOnly.map(i => i.value), { caseInsensitive: m.caseInsensitive })
+            : '';
+          if (lcp.length > q.length) {
+            m.editor.setText(lcp, { recordUndo: true, cursorToEnd: true });
+            m.items = filterCompletionCandidates(m.allItems, lcp, { caseInsensitive: m.caseInsensitive });
+            m.cursor = 0;
+            return;
+          }
+          const selected = m.items[m.cursor];
+          if (selected) {
+            const cb = m.onSelect;
+            this.modal = null;
+            await cb?.(selected);
+          }
+        }
+        return;
+      }
+      const prevQuery = m.editor.getText();
+      m.editor.handleKey(ev);
+      const nextQuery = m.editor.getText();
+      if (nextQuery !== prevQuery) {
+        m.items = nextQuery
+          ? filterCompletionCandidates(m.allItems, nextQuery, { caseInsensitive: m.caseInsensitive })
+          : [];
+        m.cursor = 0;
+      }
+      return;
+    }
+
+    if (m.type === 'job-menu') {
+      const len = m.items.length;
+      const pageStep = Math.max(1, Math.min(12, (this.renderer?.height ?? 24) - 9));
+      const navigateFolder = nextFolder => {
+        const rebuilt = this.#buildJobMenuItems(nextFolder, m.targetItems);
+        m.currentFolder = rebuilt.currentFolder;
+        m.parentFolder = rebuilt.parentFolder;
+        m.items = rebuilt.items;
+        m.cursor = 0;
+        m.hasCmdText = Boolean(this.cmdline.text.trim());
+      };
+      const executeJobItem = (item, { forceEdit = false } = {}) => {
+        const expanded = this.#expandJobItem(item, m.targetItems, m.dialect);
+        this.modal = null;
+        if (!forceEdit && item.canRunNow) {
+          this.openCommandConfirm(expanded.command);
+        } else {
+          this.cmdline.prefill(expanded.command, expanded.cursorOffset, { focus: true });
+        }
+      };
+
+      if (ev.key === 'escape') {
+        const cb = m.onCancel;
+        this.modal = null;
+        await cb?.();
+        return;
+      }
+      if (ev.key === 'up') { if (len > 0) m.cursor = (m.cursor - 1 + len) % len; return; }
+      if (ev.key === 'down') { if (len > 0) m.cursor = (m.cursor + 1) % len; return; }
+      if (ev.key === 'pageup') { if (len > 0) m.cursor = Math.max(0, m.cursor - pageStep); return; }
+      if (ev.key === 'pagedown') { if (len > 0) m.cursor = Math.min(len - 1, m.cursor + pageStep); return; }
+      if (ev.key === 'home') { if (len > 0) m.cursor = 0; return; }
+      if (ev.key === 'end') { if (len > 0) m.cursor = len - 1; return; }
+      if (ev.key === 'backspace' && m.parentFolder !== null) {
+        navigateFolder(m.parentFolder);
+        return;
+      }
+
+      const curItem = m.items[m.cursor];
+      if (ev.key === 'enter') {
+        if (!curItem) return;
+        if (curItem.kind === 'parent' || curItem.kind === 'folder') {
+          navigateFolder(curItem.path);
+        } else if (curItem.kind === 'job') {
+          executeJobItem(curItem, { forceEdit: false });
+        }
+        return;
+      }
+      if ((ev.key === 'e' || ev.key === 'tab') && curItem?.kind === 'job') {
+        executeJobItem(curItem, { forceEdit: true });
+        return;
+      }
+      if (ev.key === 's' && !ev.ctrl && !ev.alt) {
+        this.openSaveJobFromCmdlineModal({
+          folder: m.currentFolder,
+          returnFocusToCmdline: m.returnFocusToCmdline,
+          reopenJobMenu: true,
+        });
+        return;
+      }
+      if (ev.key === 'a' && !ev.ctrl && !ev.alt) {
+        const curFolder = m.currentFolder;
+        const retFocus = m.returnFocusToCmdline;
+        this.openInputModal({
+          title: 'Add Job',
+          titleHotkey: 'J',
+          prompt: '새 Job 이름 입력',
+          initialValue: '',
+          onConfirm: name => {
+            const trimmedName = String(name ?? '').trim();
+            if (!trimmedName) {
+              this.openJobMenu({ returnFocusToCmdline: retFocus, folder: curFolder });
+              return;
+            }
+            this.openInputModal({
+              title: 'Add Job Command',
+              titleHotkey: 'J',
+              prompt: '명령 템플릿 입력 ({{file}}, {{files}}, {{dir}}, {{cursor}} 사용 가능)',
+              initialValue: '',
+              onConfirm: template => {
+                const saved = this.#saveJobToConfig({ name: trimmedName, template, folder: curFolder });
+                if (saved) this.setStatus(`Job '${saved.name}' 추가됨`);
+                this.openJobMenu({ returnFocusToCmdline: retFocus, folder: saved?.folder ?? curFolder });
+              },
+              onCancel: () => this.openJobMenu({ returnFocusToCmdline: retFocus, folder: curFolder }),
+            });
+          },
+          onCancel: () => this.openJobMenu({ returnFocusToCmdline: retFocus, folder: curFolder }),
+        });
+        return;
+      }
+      if ((ev.key === 'k' || ev.key === 'f7') && !ev.ctrl && !ev.alt) {
+        const curFolder = m.currentFolder;
+        const retFocus = m.returnFocusToCmdline;
+        this.openInputModal({
+          title: 'New Job Folder',
+          titleHotkey: 'K',
+          prompt: '새 Job 폴더 이름 입력',
+          initialValue: '',
+          onConfirm: folderName => {
+            const nextPath = curFolder ? `${curFolder}/${folderName}` : folderName;
+            const created = this.#createJobFolderInConfig(nextPath);
+            if (created) this.setStatus(`Job 폴더 '${created}' 생성됨`);
+            this.openJobMenu({ returnFocusToCmdline: retFocus, folder: curFolder });
+          },
+          onCancel: () => this.openJobMenu({ returnFocusToCmdline: retFocus, folder: curFolder }),
+        });
+        return;
+      }
+      if ((ev.key === 'delete' || ev.key === 'f8') && curItem && curItem.kind !== 'parent') {
+        const curFolder = m.currentFolder;
+        const retFocus = m.returnFocusToCmdline;
+        const label = curItem.kind === 'folder' ? `폴더 '${curItem.name}/' (내부 항목 포함)` : `Job '${curItem.name}'`;
+        this.modal = {
+          type: 'confirm',
+          title: 'Delete Job',
+          message: `${label}을(를) 삭제하시겠습니까?`,
+          buttons: ['삭제', '취소'],
+          focus: 0,
+          onSelect: idx => {
+            if (idx === 0) {
+              this.#deleteJobOrFolderFromConfig(curItem);
+              this.setStatus(`${label} 삭제됨`);
+            }
+            this.openJobMenu({ returnFocusToCmdline: retFocus, folder: curFolder });
+          },
+          onCancel: () => this.openJobMenu({ returnFocusToCmdline: retFocus, folder: curFolder }),
+        };
+        return;
+      }
+      if (/^[1-9]$/.test(ev.key) && !ev.ctrl && !ev.alt) {
+        const hot = m.items.find(i => i.kind === 'job' && i.hotkey === ev.key);
+        if (hot) {
+          executeJobItem(hot, { forceEdit: false });
+          return;
+        }
+      }
+      return;
+    }
+
+    if (m.type === 'menu') {
+      const len = m.items.length;
+      const pageStep = Math.max(1, Math.min(12, (this.renderer?.height ?? 24) - 7));
+      if (ev.key === 'escape' || (m.readOnly && (ev.key === 'enter' || ev.key === ' ' || ev.key === 'f1'))) {
+        const cb = m.onCancel;
+        this.modal = null;
+        await cb?.();
+        return;
+      }
+      if (ev.key === 'up') { if (len > 0) m.cursor = (m.cursor - 1 + len) % len; return; }
+      if (ev.key === 'down') { if (len > 0) m.cursor = (m.cursor + 1) % len; return; }
+      if (ev.key === 'pageup') { if (len > 0) m.cursor = Math.max(0, m.cursor - pageStep); return; }
+      if (ev.key === 'pagedown') { if (len > 0) m.cursor = Math.min(len - 1, m.cursor + pageStep); return; }
+      if (ev.key === 'home') { if (len > 0) m.cursor = 0; return; }
+      if (ev.key === 'end') { if (len > 0) m.cursor = len - 1; return; }
       const hot = m.items.find(i => i.hotkey && i.hotkey.toLowerCase() === ev.key.toLowerCase());
       if (hot && !m.readOnly) {
         const cb = m.onSelect;
@@ -3662,8 +4859,10 @@ export class MdirApp {
     }
 
     if (m.type === 'progress') {
-      if (ev.key === 'escape') {
-        m.abortController?.abort();
+      if (ev.key === 'escape' && m.abortController) {
+        m.statsText = '취소 중...';
+        m.abortController.abort();
+        this.requestRender();
       }
       return;
     }
@@ -3689,55 +4888,78 @@ export class MdirApp {
   }
 
   async connectSftpProfile(profile, slot = '0', { password } = {}) {
-    this.setStatus(`SFTP 연결 중: ${profile.host}:${profile.port || 22}...`, 0);
+    const endpoint = `${profile.username ? `${profile.username}@` : ''}${profile.host}:${profile.port || 22}`;
+    let aborted = false;
     try {
-      const { location } = await this.sftpVfs.connect(profile, {
-        password,
-        onHostKeyVerify: info => new Promise(resolve => {
-          this.modal = {
-            type: 'confirm',
-            title: info.status === 'mismatch' ? '경고: 호스트 키 불일치' : '최초 접속 호스트 키 확인',
-            lines: [
-              `호스트: ${info.host}:${info.port}`,
-              `지문: ${info.fingerprint}`,
-              '이 서버를 신뢰하고 접속할까요?',
-            ],
-            buttons: ['신뢰·접속', '취소'],
-            focus: 1,
-            onSelect: idx => resolve(idx === 0),
-          };
-          this.requestRender({ immediate: true });
-        }),
-        onDisconnect: (rootId, prof) => {
-          if (!this.running) return;
-          this.modal = {
-            type: 'confirm',
-            title: 'SFTP 연결 끊김',
-            lines: [`${prof.host} 연결이 끊어졌습니다. 현재 경로로 재연결할까요?`],
-            buttons: ['재연결', '닫기'],
-            focus: 0,
-            onSelect: async idx => {
-              if (idx === 0) await this.connectSftpProfile(prof, slot);
-              else this.workspaces.disconnectSftpSlot(slot);
+      await this.#withBusyProgressModal({
+        title: 'SFTP Connect',
+        titleHotkey: 'S',
+        item: endpoint,
+        statsText: '네트워크 연결 중...',
+      }, async ({ signal, modal, restoreModal }) => {
+        try {
+          const { location } = await this.sftpVfs.connect(profile, {
+            password,
+            signal,
+            onHostKeyVerify: info => new Promise(resolve => {
+              this.modal = {
+                type: 'confirm',
+                title: info.status === 'mismatch' ? 'Host Key Mismatch' : 'Verify Host Key',
+                lines: [
+                  `호스트: ${info.host}:${info.port}`,
+                  `지문: ${info.fingerprint}`,
+                  '이 서버를 신뢰하고 접속할까요?',
+                ],
+                buttons: ['신뢰·접속', '취소'],
+                focus: 1,
+                onSelect: idx => {
+                  const approved = idx === 0;
+                  if (approved) restoreModal();
+                  resolve(approved);
+                },
+              };
+              this.requestRender({ immediate: true });
+            }),
+            onDisconnect: (rootId, prof) => {
+              if (!this.running) return;
+              this.modal = {
+                type: 'confirm',
+                title: 'SFTP Disconnected',
+                lines: [`${prof.host} 연결이 끊어졌습니다. 현재 경로로 재연결할까요?`],
+                buttons: ['재연결', '닫기'],
+                focus: 0,
+                onSelect: async idx => {
+                  if (idx === 0) await this.connectSftpProfile(prof, slot);
+                  else this.workspaces.disconnectSftpSlot(slot);
+                },
+              };
+              this.requestRender();
             },
-          };
-          this.requestRender();
-        },
-      });
+          });
+          signal?.throwIfAborted();
 
-      const bound = this.workspaces.bindSftpSlot(slot, location, profile);
-      if (bound && slot !== '0') {
-        const uri = `sftp://${location.rootId}${location.path}`;
-        this.store.setConfig(setQcdSlot(this.config, Number(slot), {
-          name: profile.name || profile.host,
-          path: uri,
-          sftpProfile: profile.name || profile.host,
-        }));
-      }
-      await this.loadLocation(location, { recordHistory: true });
+          const bound = this.workspaces.bindSftpSlot(slot, location, profile);
+          if (bound && slot !== '0') {
+            const uri = `sftp://${location.rootId}${location.path}`;
+            this.store.setConfig(setQcdSlot(this.config, Number(slot), {
+              name: profile.name || profile.host,
+              path: uri,
+              sftpProfile: profile.name || profile.host,
+            }));
+          }
+          modal.statsText = '원격 목록 불러오는 중...';
+          this.requestRender();
+          await this.loadLocation(location, { recordHistory: true });
+        } catch (err) {
+          if (signal?.aborted) aborted = true;
+          throw err;
+        }
+      });
       this.setStatus(`[${slot}:SFTP] ${profile.host} 연결 완료`);
     } catch (err) {
-      if (/authentication/i.test(err.message) && !password) {
+      if (aborted) {
+        this.setStatus('SFTP 연결 취소됨');
+      } else if (/authentication/i.test(err.message) && !password) {
         const ctrl = new SftpConnectController({ savedProfiles: this.config.sftpProfiles, defaultSlot: slot });
         ctrl.requestPassword(profile);
         this.modal = { type: 'sftp-connect', ctrl };

@@ -333,7 +333,7 @@ async function searchContent(provider, location, request, worker, signal) {
 }
 
 async function* walkFiles(provider, request, worker, stats, signal) {
-  const {root, caseSensitive, includeHidden} = request;
+  const {root, caseSensitive = false, includeHidden} = request;
   const ignore = compileGlobs((request.ignore ?? DEFAULT_IGNORE).join(';'), caseSensitive, false);
   const matchName = request.mode === 'regex' ? null : compileGlobs(request.pattern, caseSensitive, true);
   const rootEntry = await provider.stat?.(root, {signal, includeDosHidden: false});

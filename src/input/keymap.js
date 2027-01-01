@@ -38,9 +38,9 @@ export const LETTER_ACTIONS = Object.freeze({
   s: 'sort-menu',
   w: 'columns-cycle',
   z: 'toggle-hidden',
-  u: 'toggle-all',
+  u: 'pulldown-menu',
   j: 'job-menu',
-  y: 'my-menu',
+  y: 'copy',
   o: 'setup',
   q: 'quit',
 });
@@ -113,10 +113,30 @@ export function isJumpSearchChar(ev, { searchActive = false } = {}) {
   return searchActive ? /^[a-z0-9._-]$/.test(ev.key) : /^[a-z0-9]$/.test(ev.key);
 }
 
-function resolveSymbolKey(ev) {
+const SHIFTED_SYMBOL_MAP = Object.freeze({
+  '/': '?',
+  ',': '<',
+  '.': '>',
+  '=': '+',
+  '-': '_',
+  '[': '{',
+  ']': '}',
+  ';': ':',
+  "'": '"',
+  '\\': '|',
+  '`': '~',
+  '8': '*',
+});
+
+export function resolveSymbolKey(ev) {
   if (!ev) return '';
-  if (ev.shift && typeof ev.text === 'string' && ev.text.length === 1 && !/^[A-Za-z0-9\s]$/.test(ev.text)) {
-    return ev.text;
+  if (ev.shift && !ev.keypad) {
+    if (typeof ev.text === 'string' && ev.text.length === 1 && ev.text !== ev.key && !/^[A-Za-z0-9\s]$/.test(ev.text)) {
+      return ev.text;
+    }
+    if (Object.hasOwn(SHIFTED_SYMBOL_MAP, ev.key)) {
+      return SHIFTED_SYMBOL_MAP[ev.key];
+    }
   }
   return ev.key;
 }
@@ -154,13 +174,21 @@ export function resolveFileListKey(ev, { searchActive = false } = {}) {
     return { type: FKEY_ACTIONS[ev.key] };
   }
 
-  // 4. Navigation keys (Any+Left / Any+Right browse directory history;
-  //    Any+Up / Any+Down behave like Any+PageUp / Any+PageDown;
-  //    Any+Up / Any+Down behave like Any+PageUp / Any+PageDown;
-  //    Any+PageUp / Any+PageDown / Any+Home / Any+End jump to current screen edge first, then original move)
-  if (ev.shift || ev.alt || ev.ctrl) {
-    if (ev.key === 'up') return { type: 'screen-page-up' };
-    if (ev.key === 'down') return { type: 'screen-page-down' };
+  // 4. Navigation keys (Shift+Arrow / PageUp / PageDown / Home / End select ranges in the grid;
+  //    Alt/Ctrl+Left / Alt/Ctrl+Right browse directory history;
+  //    Alt/Ctrl+Up / Alt/Ctrl+Down behave like Alt/Ctrl+PageUp / PageDown;
+  //    Alt/Ctrl+PageUp / PageDown / Home / End jump to current screen edge first, then original move)
+  if (ev.shift && !ev.alt && !ev.ctrl) {
+    if (ev.key === 'up') return { type: 'select-up' };
+    if (ev.key === 'down') return { type: 'select-down' };
+    if (ev.key === 'left') return { type: 'select-left' };
+    if (ev.key === 'right') return { type: 'select-right' };
+    if (ev.key === 'pageup') return { type: 'select-page-up' };
+    if (ev.key === 'pagedown') return { type: 'select-page-down' };
+    if (ev.key === 'home') return { type: 'select-home' };
+    if (ev.key === 'end') return { type: 'select-end' };
+  }
+  if (ev.alt || ev.ctrl) {
     if (ev.key === 'up') return { type: 'screen-page-up' };
     if (ev.key === 'down') return { type: 'screen-page-down' };
     if (ev.key === 'left') return { type: 'history-back' };
@@ -201,15 +229,19 @@ export function resolveFileListKey(ev, { searchActive = false } = {}) {
     case '/': return { type: 'find' };
     case '[':
     case '{':
-      return { type: 'prev-match' };
+      return { type: 'drive-start' };
     case ']':
     case '}':
-      return { type: 'next-match' };
+      return { type: 'drive-end' };
     case '<': return { type: 'history-back' };
     case '>': return { type: 'history-forward' };
-    case '=': return { type: 'invert-selection' };
+    case '=': return { type: 'invert-selection', includeDirs: true };
     case ',': return { type: 'insert-filename' };
-    case 'tab': return { type: 'toggle-cmdline' };
+    case '"':
+    case "'":
+      return { type: 'cmdline-filename' };
+    case 'tab':
+      return { type: 'toggle-cmdline' };
     case 'backspace':
       if (ev.shift || ev.alt || ev.ctrl) return { type: 'history-back' };
       return { type: 'parent' };

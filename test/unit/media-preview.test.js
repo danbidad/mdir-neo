@@ -8,10 +8,13 @@ import CRC32 from 'crc-32';
 import { detectGraphicsProtocol } from '../../src/core/env-detect.js';
 import {
   buildImagePreview,
+  buildVideoTimestamps,
   decodePngPureJs,
   encodeITerm2,
   encodeKittyPng,
   encodeSixel,
+  formatVideoDuration,
+  isVideoFile,
   rgbToHalfBlockCells,
 } from '../../src/core/media-preview.js';
 import { sgrTransition } from '../../src/renderer/ansi.js';
@@ -133,4 +136,112 @@ test('buildImagePreview decodes real PNG and ViewerView hides badge and bottom f
   assert.ok(!lines[14].includes('sample-photo.png'));
   assert.ok(!lines[15].includes('sample-photo.png'));
   assert.ok(state.imageLayout);
+
+  // When graphicSequence is active, ViewerView must NOT draw half-block '▀' mosaic underneath
+  const bodyText = lines.slice(1, 15).join('\n');
+  assert.ok(!bodyText.includes('▀'));
+
+  // When graphicSequence is disabled (fallback/non-TTY), ViewerView draws half-block '▀' cells
+  const fallbackBuf = new ScreenBuffer(60, 16);
+  renderViewerView(fallbackBuf, state, MDIR_THEME, { useGraphic: false });
+  const fallbackBody = fallbackBuf.toPlainLines().slice(1, 15).join('\n');
+  assert.ok(fallbackBody.includes('▀'));
+});
+
+test('buildImagePreview uses cellSize for Sixel sizing and centering', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'mdir-img-cell-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const filePath = path.join(dir, 'tall.png');
+  const png = makeTestPng(120, 240, () => [200, 180, 160]);
+  await writeFile(filePath, png);
+
+  const preview = await buildImagePreview(filePath, {
+    width: 80,
+    height: 30,
+    envInfo: { graphicsProtocol: 'sixel', tools: {} },
+    cacheDir: dir,
+    cellSize: { width: 12, height: 24 },
+  });
+
+  assert.equal(preview.error, null);
+  assert.ok(preview.graphicSequence?.startsWith('\x1bP0;1;0q"1;1;120;240'));
+  assert.equal(preview.graphicCols, 10);
+  assert.equal(preview.graphicRows, 10);
+
+  const buf = new ScreenBuffer(80, 30);
+  const state = { kind: 'image', name: 'tall.png', imagePreview: preview };
+  renderViewerView(buf, state, MDIR_THEME);
+  assert.equal(state.imageLayout.cols, 10);
+  assert.equal(state.imageLayout.cellRows, 10);
+  assert.equal(state.imageLayout.startX, 35);
+  assert.equal(state.imageLayout.startY, 10);
+});
+
+test('video helpers and ViewerView render animated image and video preview controls', () => {
+  assert.equal(isVideoFile('clip.mp4'), true);
+  assert.equal(isVideoFile('movie.MKV'), true);
+  assert.equal(isVideoFile('photo.jpg'), false);
+
+  assert.equal(formatVideoDuration(0), '0:00');
+  assert.equal(formatVideoDuration(65), '1:05');
+  assert.equal(formatVideoDuration(3661), '1:01:01');
+
+  assert.deepEqual(buildVideoTimestamps(0), [0]);
+  assert.deepEqual(buildVideoTimestamps(5), [0, 1, 2, 3, 4]);
+  const steps = buildVideoTimestamps(100, 10);
+  assert.equal(steps.length, 10);
+  assert.equal(steps[0], 0);
+  assert.equal(steps[9], 95);
+
+  // Animated image view header/footer
+  const animBuf = new ScreenBuffer(80, 16);
+  const frame0 = { cells: [[{ fg: '#ff0000', bg: '#ff0000' }]], graphicSequence: '\x1bP0;1;0q\x1b\\', delayMs: 80 };
+  const frame1 = { cells: [[{ fg: '#00ff00', bg: '#00ff00' }]], graphicSequence: '\x1bP0;1;0q\x1b\\', delayMs: 80 };
+  const animState = {
+    kind: 'image',
+    name: 'dance.gif',
+    frameIndex: 1,
+    playing: false,
+    imagePreview: {
+      meta: { format: 'GIF', width: 320, height: 240, size: 12345 },
+      cols: 10,
+      cellRows: 5,
+      graphicCols: 10,
+      graphicRows: 5,
+      animated: true,
+      frames: [frame0, frame1],
+    },
+  };
+  renderViewerView(animBuf, animState, MDIR_THEME);
+  const animLines = animBuf.toPlainLines();
+  assert.ok(animLines[0].includes('일시정지 2/2'));
+  assert.ok(animLines[15].includes('Space 재생/일시정지'));
+  assert.ok(animLines[15].includes('←→ 프레임 이동'));
+
+  // Video preview view header/footer
+  const vidBuf = new ScreenBuffer(90, 16);
+  const vidState = {
+    kind: 'video',
+    name: 'sample.mp4',
+    frameIndex: 2,
+    playing: true,
+    videoMeta: { format: 'MP4', codec: 'H264', width: 1920, height: 1080, duration: 120, size: 5000000 },
+    timestamps: [0, 20, 40, 60],
+    currentFrame: {
+      cols: 20,
+      cellRows: 10,
+      graphicCols: 20,
+      graphicRows: 10,
+      cells: [[{ fg: '#112233', bg: '#445566' }]],
+      graphicSequence: '\x1bP0;1;0q\x1b\\',
+    },
+  };
+  renderViewerView(vidBuf, vidState, MDIR_THEME);
+  const vidLines = vidBuf.toPlainLines();
+  assert.ok(vidLines[0].includes('H264 1920x1080'));
+  assert.ok(vidLines[0].includes('0:40/2:00'));
+  assert.ok(vidLines[0].includes('3/4'));
+  assert.ok(vidLines[15].includes('←→ 구간 탐색'));
+  assert.ok(vidLines[15].includes('1초'));
+  assert.ok(!vidLines.slice(1, 15).join('\n').includes('▀'));
 });

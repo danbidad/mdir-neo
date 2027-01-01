@@ -15,6 +15,10 @@ export function normalizeSortMode(mode) {
 }
 
 const group = {exit: 0, parent: 0, drive: 1, directory: 2, file: 3, symlink: 3, bookmark: 4};
+function entryGroup(entry) {
+  if (entry.kind === 'symlink' && entry.linkTargetKind === 'directory') return group.directory;
+  return group[entry.kind];
+}
 const compare = {
   name: (a, b) => collator.compare(a.name, b.name),
   ext: (a, b) => collator.compare(extname(a.name), extname(b.name)),
@@ -27,7 +31,7 @@ export function sortEntries(entries, {mode = 'order', descending = false} = {}) 
   const key = normalizeSortMode(mode);
   const direction = descending ? -1 : 1;
   return entries.toSorted((a, b) => {
-    const byGroup = group[a.kind] - group[b.kind];
+    const byGroup = entryGroup(a) - entryGroup(b);
     if (byGroup || key === 'order' || !['directory', 'file', 'symlink'].includes(a.kind)) return byGroup;
     return direction * (compare[key](a, b) || compare.name(a, b));
   });

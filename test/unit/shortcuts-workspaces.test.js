@@ -17,7 +17,7 @@ test('Shift+A..Z unified with Alt/Ctrl while excluding 6 colliding terminal Ctrl
   assert.equal(resolveFileListKey(keyOf('I')).type, 'attributes');
   assert.equal(resolveFileListKey(keyOf('A')).type, 'archive-menu');
   assert.equal(resolveFileListKey(keyOf('J')).type, 'job-menu');
-  assert.equal(resolveFileListKey(keyOf('Y')).type, 'my-menu');
+  assert.equal(resolveFileListKey(keyOf('Y')).type, 'copy');
   assert.equal(resolveFileListKey(keyOf('O')).type, 'setup');
   assert.equal(resolveFileListKey(keyOf('Q')).type, 'quit');
 
@@ -62,7 +62,7 @@ test('F1..F12 modifier-agnostic aliases, selection shortcuts, and workspace keys
   assert.equal(resolveFileListKey(keyOf('=')).type, 'invert-selection');
   assert.equal(resolveFileListKey(keyOf(',')).type, 'insert-filename');
   assert.deepEqual(resolveFileListKey(keyOf('*')), { type: 'invert-selection' });
-  assert.deepEqual(resolveFileListKey(keyOf('U')), { type: 'toggle-all' });
+  assert.deepEqual(resolveFileListKey(keyOf('U')), { type: 'pulldown-menu' });
   assert.deepEqual(resolveFileListKey(keyOf('\x1b[2~')), { type: 'toggle-selection' }); // Insert
   assert.deepEqual(resolveFileListKey(keyOf('\x1b[2;5~')), { type: 'clipboard-copy' }); // Ctrl+Insert
   assert.deepEqual(resolveFileListKey(keyOf('\x1b[2;2~')), { type: 'clipboard-paste' }); // Shift+Insert
@@ -74,15 +74,24 @@ test('F1..F12 modifier-agnostic aliases, selection shortcuts, and workspace keys
   assert.deepEqual(resolveFileListKey(keyOf('\x1b[B')), { type: 'down' }); // Plain Down
   assert.deepEqual(resolveFileListKey(keyOf('\x1b[D')), { type: 'left' }); // Plain Left
   assert.deepEqual(resolveFileListKey(keyOf('\x1b[C')), { type: 'right' }); // Plain Right
-  for (const mod of [2, 3, 4, 5, 6, 7, 8]) {
-    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}A`)), { type: 'screen-page-up' }); // Any+Up -> Any+PageUp
-    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}B`)), { type: 'screen-page-down' }); // Any+Down -> Any+PageDown
-    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}D`)), { type: 'history-back' }); // Any+Left
-    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}C`)), { type: 'history-forward' }); // Any+Right
-    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[5;${mod}~`)), { type: 'screen-page-up' }); // Any+PageUp
-    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[6;${mod}~`)), { type: 'screen-page-down' }); // Any+PageDown
-    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}H`)), { type: 'screen-home' }); // Any+Home
-    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}F`)), { type: 'screen-end' }); // Any+End
+  // Pure Shift+Arrow / PageUp / PageDown / Home / End select ranges in the file list
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[1;2A')), { type: 'select-up' }); // Shift+Up
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[1;2B')), { type: 'select-down' }); // Shift+Down
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[1;2D')), { type: 'select-left' }); // Shift+Left
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[1;2C')), { type: 'select-right' }); // Shift+Right
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[5;2~')), { type: 'select-page-up' }); // Shift+PageUp
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[6;2~')), { type: 'select-page-down' }); // Shift+PageDown
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[1;2H')), { type: 'select-home' }); // Shift+Home
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[1;2F')), { type: 'select-end' }); // Shift+End
+  for (const mod of [3, 4, 5, 6, 7, 8]) {
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}A`)), { type: 'screen-page-up' }); // Alt/Ctrl+Up
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}B`)), { type: 'screen-page-down' }); // Alt/Ctrl+Down
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}D`)), { type: 'history-back' }); // Alt/Ctrl+Left
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}C`)), { type: 'history-forward' }); // Alt/Ctrl+Right
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[5;${mod}~`)), { type: 'screen-page-up' }); // Alt/Ctrl+PageUp
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[6;${mod}~`)), { type: 'screen-page-down' }); // Alt/Ctrl+PageDown
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}H`)), { type: 'screen-home' }); // Alt/Ctrl+Home
+    assert.deepEqual(resolveFileListKey(keyOf(`\x1b[1;${mod}F`)), { type: 'screen-end' }); // Alt/Ctrl+End
   }
   assert.deepEqual(resolveFileListKey(keyOf('\x1b[5~')), { type: 'page-up' }); // Plain PageUp
   assert.deepEqual(resolveFileListKey(keyOf('\x1b[6~')), { type: 'page-down' }); // Plain PageDown
@@ -117,13 +126,13 @@ test('Jump search keeps -, ., _ as search chars and exits cleanly on command key
   assert.deepEqual(resolveFileListKey(keyOf(']'), { searchActive: true }), { type: 'next-match' });
   assert.deepEqual(resolveFileListKey(keyOf('{'), { searchActive: true }), { type: 'prev-match' });
   assert.deepEqual(resolveFileListKey(keyOf('}'), { searchActive: true }), { type: 'next-match' });
-  assert.deepEqual(resolveFileListKey(keyOf('['), { searchActive: false }), { type: 'prev-match' });
-  assert.deepEqual(resolveFileListKey(keyOf(']'), { searchActive: false }), { type: 'next-match' });
-  assert.deepEqual(resolveFileListKey(keyOf('{'), { searchActive: false }), { type: 'prev-match' });
-  assert.deepEqual(resolveFileListKey(keyOf('}'), { searchActive: false }), { type: 'next-match' });
+  assert.deepEqual(resolveFileListKey(keyOf('['), { searchActive: false }), { type: 'drive-start' });
+  assert.deepEqual(resolveFileListKey(keyOf(']'), { searchActive: false }), { type: 'drive-end' });
+  assert.deepEqual(resolveFileListKey(keyOf('{'), { searchActive: false }), { type: 'drive-start' });
+  assert.deepEqual(resolveFileListKey(keyOf('}'), { searchActive: false }), { type: 'drive-end' });
   assert.deepEqual(resolveFileListKey(keyOf('/'), { searchActive: false }), { type: 'find' });
-  const cmdDuringSearch = resolveFileListKey(keyOf('D'), { searchActive: true });
-  assert.equal(cmdDuringSearch.type, 'drive-menu');
+  const cmdDuringSearch = resolveFileListKey(keyOf('K'), { searchActive: true });
+  assert.equal(cmdDuringSearch.type, 'mkdir');
   assert.equal(cmdDuringSearch.clearSearch, true);
 });
 
@@ -217,10 +226,10 @@ test('Combined modifier chords (Ctrl+Shift, Ctrl+Alt, Shift+Alt, Ctrl+Shift+Alt)
     ['+', 'select-pattern'],
     ['-', 'deselect-pattern'],
     ['/', 'find'],
-    ['[', 'prev-match'],
-    ['{', 'prev-match'],
-    [']', 'next-match'],
-    ['}', 'next-match'],
+    ['[', 'drive-start'],
+    ['{', 'drive-start'],
+    [']', 'drive-end'],
+    ['}', 'drive-end'],
     ['<', 'history-back'],
     ['>', 'history-forward'],
     ['=', 'invert-selection'],
@@ -245,6 +254,42 @@ test('Combined modifier chords (Ctrl+Shift, Ctrl+Alt, Shift+Alt, Ctrl+Shift+Alt)
   assert.equal(resolveFileListKey(keyOf('\x1b[56:42;6u')).type, 'invert-selection'); // Ctrl+Shift+8 (*)
   assert.equal(resolveFileListKey(keyOf('\x1b[91:123;6u'), { searchActive: true }).type, 'prev-match'); // Ctrl+Shift+[ ({)
   assert.equal(resolveFileListKey(keyOf('\x1b[93:125;8u'), { searchActive: true }).type, 'next-match'); // Ctrl+Alt+Shift+] (})
+
+  // Shifted symbol pairs without explicit `:shifted` (CSI u & modifyOtherKeys):
+  // Ctrl/Alt/Ctrl+Alt without Shift -> unshifted action; Shift/Alt+Shift/Ctrl+Shift/Ctrl+Alt+Shift -> shifted action
+  const shiftedPairCases = [
+    ['/', 'find', '?', 'help'],
+    [',', 'insert-filename', '<', 'history-back'],
+    ['.', 'start-dir', '>', 'history-forward'],
+    ['=', 'invert-selection', '+', 'select-pattern'],
+  ];
+  for (const [unshifted, unshiftedAct, shifted, shiftedAct] of shiftedPairCases) {
+    const ucp = unshifted.codePointAt(0);
+    const scp = shifted.codePointAt(0);
+    for (const mod of [3, 5, 7]) { // Alt, Ctrl, Ctrl+Alt (no Shift)
+      assert.equal(resolveFileListKey(keyOf(`\x1b[${ucp};${mod}u`)).type, unshiftedAct, `CSI u ${unshifted} mod=${mod}`);
+      assert.equal(resolveFileListKey(keyOf(`\x1b[27;${mod};${ucp}~`)).type, unshiftedAct, `modifyOtherKeys ${unshifted} mod=${mod}`);
+      assert.equal(resolveFileListKey(keyOf(`\x1b[${scp};${mod}u`)).type, shiftedAct, `CSI u ${shifted} mod=${mod}`);
+    }
+    for (const mod of [2, 4, 6, 8]) { // Shift, Alt+Shift, Ctrl+Shift, Ctrl+Alt+Shift
+      assert.equal(resolveFileListKey(keyOf(`\x1b[${ucp};${mod}u`)).type, shiftedAct, `CSI u Shift+${unshifted} mod=${mod}`);
+      assert.equal(resolveFileListKey(keyOf(`\x1b[27;${mod};${ucp}~`)).type, shiftedAct, `modifyOtherKeys Shift+${unshifted} mod=${mod}`);
+      assert.equal(resolveFileListKey(keyOf(`\x1b[${scp};${mod}u`)).type, shiftedAct, `CSI u Shift+${shifted} mod=${mod}`);
+    }
+  }
+  // Ctrl+Shift+8 / Alt+Shift+8 without `:shifted` -> '*' (invert-selection)
+  assert.equal(resolveFileListKey(keyOf('\x1b[56;4u')).type, 'invert-selection');
+  assert.equal(resolveFileListKey(keyOf('\x1b[56;6u')).type, 'invert-selection');
+  assert.equal(resolveFileListKey(keyOf('\x1b[27;6;56~')).type, 'invert-selection');
+  assert.deepEqual(resolveFileListKey(keyOf('\t'), { searchActive: true }), { type: 'toggle-cmdline', clearSearch: true }); // Tab exits search and enters command line
+  assert.deepEqual(resolveFileListKey(keyOf('\x1b[Z'), { searchActive: true }), { type: 'toggle-cmdline', clearSearch: true }); // Shift+Tab exits search and enters command line
+  assert.equal(resolveFileListKey(keyOf('\t'), { searchActive: false }).type, 'toggle-cmdline'); // Tab enters command line
+  assert.equal(resolveFileListKey(keyOf('\x1b[Z'), { searchActive: false }).type, 'toggle-cmdline'); // Shift+Tab enters command line
+  assert.equal(resolveFileListKey(keyOf(':'), { searchActive: false }), null); // : no longer enters command line
+  assert.equal(resolveFileListKey(keyOf(';'), { searchActive: false }), null); // ; no longer enters command line
+  assert.equal(resolveFileListKey(keyOf('"'), { searchActive: false }).type, 'cmdline-filename'); // " starts fresh command with filename
+  assert.equal(resolveFileListKey(keyOf("'"), { searchActive: false }).type, 'cmdline-filename'); // ' also starts fresh command with filename
+  assert.equal(resolveFileListKey(keyOf('\x1b[39:34;2u'), { searchActive: false }).type, 'cmdline-filename'); // Kitty Shift+' (")
   assert.equal(resolveFileListKey(keyOf('\x1b[32;2u')).type, 'toggle-selection'); // Shift+Space
 
   // SetupView with combined modifiers
@@ -290,4 +335,34 @@ test('dot returns from another location to the launch directory', async () => {
   await app.executeFileListAction(resolveFileListKey(keyOf('.')));
   assert.equal(app.ws.location.path, '/launch');
   assert.equal(loaded.options.recordHistory, true);
+});
+
+test('file list jump-search finds the nearest next match after the cursor and keeps origin across refine/backspace', async () => {
+  const app = new MdirApp({ startPath: '/work', platform: 'linux' });
+  app.workspaces = new WorkspaceManager({ launchLocation: localLocation('/work', 'linux'), homeDir: '/home', platform: 'linux' });
+  app.visibleEntries = [
+    { kind: 'file', name: 'alpha.txt', path: '/work/alpha.txt' },
+    { kind: 'file', name: 'app.txt', path: '/work/app.txt' },
+    { kind: 'file', name: 'archive.txt', path: '/work/archive.txt' },
+    { kind: 'file', name: 'beta.txt', path: '/work/beta.txt' },
+  ];
+  app.ws.cursor = 1; // app.txt
+
+  // Typing 'a' from app.txt jumps to nearest next match archive.txt (2), not alpha.txt (0)
+  await app.executeFileListAction({ type: 'jump-search', text: 'a' });
+  assert.equal(app.ws.cursor, 2);
+
+  // Refining 'a' -> 'ar' keeps archive.txt (2)
+  await app.executeFileListAction({ type: 'jump-search', text: 'r' });
+  assert.equal(app.ws.cursor, 2);
+
+  // Backspace back to 'a' still resolves from origin (1) -> archive.txt (2)
+  await app.executeFileListAction({ type: 'search-backspace' });
+  assert.equal(app.ws.cursor, 2);
+
+  // Starting a fresh search from beta.txt (3) wraps around to alpha.txt (0)
+  await app.executeFileListAction({ type: 'cancel-search' });
+  app.ws.cursor = 3;
+  await app.executeFileListAction({ type: 'jump-search', text: 'a' });
+  assert.equal(app.ws.cursor, 0);
 });

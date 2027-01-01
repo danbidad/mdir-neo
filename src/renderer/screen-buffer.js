@@ -186,6 +186,8 @@ export class ScreenBuffer {
     ascii = false,
     title = '',
     titleStyle,
+    titleHotkey = '',
+    titleHotkeyStyle,
     shadow = false,
   } = {}) {
     if (width < 2 || height < 2) return;
@@ -222,15 +224,46 @@ export class ScreenBuffer {
     this.drawVLine(x, y + 1, height - 2, bs, b.v);
     this.drawVLine(x + width - 1, y + 1, height - 2, bs, b.v);
 
-    if (title && width > 6) {
-      const label = `[ ${title} ]`;
-      const maxTitle = width - 4;
-      const startX = x + Math.max(2, Math.floor((width - Math.min(stringWidth(label), maxTitle)) / 2));
-      this.drawText(startX, y, label, titleStyle ?? bs, maxTitle);
+    if (title && width > 2 && height > 2) {
+      const contentW = width - 2;
+      const ts = normalizeStyle(titleStyle ?? bs, this.defaultStyle);
+      this.fillRect(x + 1, y + 1, contentW, 1, ts, ' ');
+      const titleText = String(title);
+      const titleW = Math.min(stringWidth(titleText), contentW);
+      const startX = x + 1 + Math.max(0, Math.floor((contentW - titleW) / 2));
+      const maxDrawW = Math.max(0, x + width - 1 - startX);
+      const hk = typeof titleHotkey === 'string' && titleHotkey.length === 1 ? titleHotkey : '';
+      let hi = -1;
+      if (hk) {
+        hi = titleText.indexOf(hk.toUpperCase());
+        if (hi < 0) hi = titleText.toLowerCase().indexOf(hk.toLowerCase());
+      }
+      if (hi >= 0) {
+        const hs = normalizeStyle(titleHotkeyStyle ?? { ...ts, fg: 'red', bold: true }, ts);
+        let curX = startX;
+        let rem = maxDrawW;
+        const before = titleText.slice(0, hi);
+        if (before && rem > 0) {
+          const used = this.drawText(curX, y + 1, before, ts, rem);
+          curX += used;
+          rem -= used;
+        }
+        if (rem > 0) {
+          const used = this.drawText(curX, y + 1, titleText[hi], hs, rem);
+          curX += used;
+          rem -= used;
+        }
+        const after = titleText.slice(hi + 1);
+        if (after && rem > 0) {
+          this.drawText(curX, y + 1, after, ts, rem);
+        }
+      } else {
+        this.drawText(startX, y + 1, titleText, ts, maxDrawW);
+      }
     }
   }
 
-  drawBoxDivider(x, y, width, style, { boxType = 'double', ascii = false } = {}) {
+  drawBoxDivider(x, y, width, style, { boxType = 'single', ascii = false } = {}) {
     if (width < 2 || y < 0 || y >= this.height) return;
     const b = getBoxChars(boxType, ascii);
     const s = normalizeStyle(style, this.defaultStyle);

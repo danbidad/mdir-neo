@@ -497,11 +497,11 @@ test('renderDirPickerModal auto-scrolls a long Hangul path in input mode', () =>
   });
   picker.inputMode = true;
   const pos = renderDirPickerModal(buf, picker, theme, {});
-  assert.deepEqual(pos, { visible: true, x: 70, y: 10 });
+  assert.deepEqual(pos, { visible: true, x: 70, y: 11 });
   assert.ok(pos.x < buf.width);
   // 첫 가시 음절은 셀 18 지점의 10번째 음절('차')이며 패딩 공백 없이 입력창 왼쪽에 온다.
-  assert.equal(buf.getCell(8, 10).char, '차');
-  assert.equal(buf.getCell(8, 10).width, 2);
+  assert.equal(buf.getCell(8, 11).char, '차');
+  assert.equal(buf.getCell(8, 11).width, 2);
 });
 
 test('renderDirPickerModal returns a cell-based cursor only in input mode', () => {

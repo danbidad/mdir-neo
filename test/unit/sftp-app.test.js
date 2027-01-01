@@ -99,6 +99,21 @@ test('Windows inline drive formatting and CLI argument parsing', () => {
   assert.equal(formatDriveListLabel(unready, 10), '[-E-]    —');
   assert.equal(formatDriveListLabel(unready, 5), '[-E-]');
 
+  // Drive media type tag after [-X-] (SSD / HDD / USB / EXT / SD / ODD / NET) aligns volume labels
+  const ssd = { kind: 'drive', letter: 'C', label: 'Win11', mediaType: 'SSD', totalBytes: 500 * 1024 ** 3, freeBytes: 120 * 1024 ** 3, ready: true };
+  const hdd = { kind: 'drive', letter: 'F', label: '3T', mediaType: 'HDD', totalBytes: 3 * 1024 ** 4, freeBytes: 750 * 1024 ** 3, ready: true };
+  const usb = { kind: 'drive', letter: 'G', label: 'BOOT', mediaType: 'USB', totalBytes: 32 * 1024 ** 3, freeBytes: 20 * 1024 ** 3, ready: true };
+  const ext = { kind: 'drive', letter: 'H', label: 'BACKUP', mediaType: 'EXT', totalBytes: 4 * 1024 ** 4, freeBytes: 1.5 * 1024 ** 4, ready: true };
+  const sd = { kind: 'drive', letter: 'I', label: 'CAM', mediaType: 'SD', totalBytes: 64 * 1024 ** 3, freeBytes: 40 * 1024 ** 3, ready: true };
+  assert.equal(formatDriveCellLabel(ssd), '[-C-] SSD 500G');
+  assert.equal(formatDriveFooterDetail(ssd), '[-C-] SSD Win11  여유 120GB / 전체 500GB');
+  assert.equal(formatDriveListLabel(hdd, 26), '[-F-] HDD 3T     750GB/3TB');
+  assert.equal(formatDriveListLabel(usb, 22), '[-G-] USB BOOT    32GB');
+  assert.equal(formatDriveListLabel(ext, 16), '[-H-] EXT BACKUP');
+  assert.equal(formatDriveListLabel(sd, 16), '[-I-] SD  CAM');
+  // Ultra-narrow column keeps drive letter intact when media tag does not fit
+  assert.equal(formatDriveListLabel(ssd, 6), '[-C-]');
+
   const parsed = parseCliArgs(['--theme', 'nc', '--no-animation', '--mcd', '/tmp']);
   assert.equal(parsed.values.theme, 'nc');
   assert.equal(parsed.values['no-animation'], true);
@@ -170,6 +185,88 @@ test('Headless MdirApp end-to-end smoke test (render, jump search, cmdline, setu
     // Tab focuses command line and ',' from files inserts filename
     await app.handleKey(keyOf(','));
     assert.ok(app.cmdline.text.includes('beta.json'));
+
+    await app.cleanupResources();
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('openArchiveInSlot9 and connectSftpProfile show blocking progress modal and cancel on Esc', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mdir-busy-modal-'));
+  const cfgDir = path.join(dir, 'cfg');
+  const workDir = path.join(dir, 'work');
+  await fs.mkdir(workDir, { recursive: true });
+  await fs.writeFile(path.join(workDir, 'a.txt'), 'a');
+  await fs.writeFile(path.join(workDir, 'b.txt'), 'b');
+
+  try {
+    const stdin = new PassThrough();
+    const stdout = {
+      isTTY: false,
+      columns: 100,
+      rows: 30,
+      write: () => {},
+      on: () => {},
+      off: () => {},
+    };
+    const app = new MdirApp({
+      startPath: workDir,
+      noAnimation: true,
+      stdin,
+      stdout,
+      env: {},
+      configPaths: { config: cfgDir, cache: path.join(cfgDir, 'cache'), state: path.join(cfgDir, 'state') },
+    });
+
+    await app.init();
+    await app.loadLocation(app.ws.location, { recordHistory: true });
+    const startCursor = app.ws.cursor;
+
+    // 1. Archive mount shows blocking progress modal; cursor keys are blocked; Esc cancels cleanly
+    let archiveSignal = null;
+    app.archiveVfs.mount = (_src, opts) => new Promise((_resolve, reject) => {
+      archiveSignal = opts.signal;
+      opts.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    });
+
+    const arcPromise = app.openArchiveInSlot9({ name: 'big.zip', path: path.join(workDir, 'big.zip') });
+    assert.equal(app.modal?.type, 'progress');
+    assert.equal(app.modal?.title, 'Archive');
+    app.renderNow({ forceFull: true });
+    assert.ok(app.renderer.buffer.toPlainLines().join('\n').includes('big.zip'));
+
+    await app.handleKey(keyOf('\x1b[B')); // Down arrow must be blocked
+    assert.equal(app.ws.cursor, startCursor);
+    assert.equal(app.modal?.type, 'progress');
+
+    await app.handleKey(keyOf('\x1b')); // Esc aborts mount
+    await arcPromise;
+    assert.equal(archiveSignal?.aborted, true);
+    assert.equal(app.modal, null);
+    assert.equal(app.statusMessage, '압축 열기 취소됨');
+
+    // 2. SFTP connect shows blocking progress modal; cursor keys are blocked; Esc cancels cleanly
+    let sftpSignal = null;
+    app.sftpVfs.connect = (_profile, opts) => new Promise((_resolve, reject) => {
+      sftpSignal = opts.signal;
+      opts.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    });
+
+    const sftpPromise = app.connectSftpProfile({ host: 'example.com', port: 22, username: 'alice' }, '0');
+    assert.equal(app.modal?.type, 'progress');
+    assert.equal(app.modal?.title, 'SFTP Connect');
+    app.renderNow({ forceFull: true });
+    assert.ok(app.renderer.buffer.toPlainLines().join('\n').includes('alice@example.com:22'));
+
+    await app.handleKey(keyOf('\x1b[B')); // Down arrow must be blocked
+    assert.equal(app.ws.cursor, startCursor);
+
+    await app.handleKey(keyOf('\x1b')); // Esc aborts SFTP connect
+    await sftpPromise;
+    assert.equal(sftpSignal?.aborted, true);
+    assert.equal(app.modal, null);
+    assert.equal(app.statusMessage, 'SFTP 연결 취소됨');
 
     await app.cleanupResources();
   } finally {

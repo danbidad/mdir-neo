@@ -9,6 +9,7 @@ import { displayWidth, padText } from '../ui/layout.js';
 export class CommandLineController {
   #editor = new TextEditorBuffer('', { multiline: true });
   #focused = false;
+  #hidden = false;
   #history = [];
   #historyIndex = -1; // -1 = editing current draft
   #draft = '';
@@ -19,6 +20,7 @@ export class CommandLineController {
   }
 
   get focused() { return this.#focused; }
+  get visible() { return this.#focused || (this.hasContent && !this.#hidden); }
   get editor() { return this.#editor; }
   get text() { return this.#editor.getText(); }
   get hasContent() { return this.#editor.getText().length > 0; }
@@ -31,14 +33,21 @@ export class CommandLineController {
 
   focus() {
     this.#focused = true;
+    this.#hidden = false;
   }
 
   blur() {
     this.#focused = false;
   }
 
+  hide() {
+    this.#focused = false;
+    this.#hidden = true;
+  }
+
   toggleFocus() {
     this.#focused = !this.#focused;
+    if (this.#focused) this.#hidden = false;
     return this.#focused;
   }
 
@@ -47,60 +56,136 @@ export class CommandLineController {
     this.#historyIndex = -1;
     this.#draft = '';
     this.#scrollTop = 0;
+    this.#hidden = false;
   }
 
   prefill(text, cursorOffset = null, { focus = true } = {}) {
     this.#editor.setText(text, { recordUndo: true, cursorToEnd: cursorOffset === null });
     if (cursorOffset !== null) this.#editor.setCursorFromOffset(cursorOffset);
     this.#historyIndex = -1;
+    this.#hidden = false;
     if (focus) this.#focused = true;
+  }
+
+  #leadingSpacePrefix() {
+    const text = this.#editor.getText();
+    const offset = this.#editor.getCursorOffset();
+    const before = text.slice(0, offset);
+    return (!before || !/\s$/.test(before)) ? ' ' : '';
   }
 
   insertFilenames(names, dialect = 'posix') {
     if (!names?.length) return;
-    const snippet = names.map(n => escapeShellArg(n, dialect)).join(' ') + ' ';
+    const prefix = this.#leadingSpacePrefix();
+    const snippet = prefix + names.map(n => escapeShellArg(n, dialect)).join(' ') + ' ';
     this.#editor.insertText(snippet);
     this.#historyIndex = -1;
+    this.#hidden = false;
   }
 
   insertPath(pathStr, dialect = 'posix') {
     if (!pathStr) return;
-    this.#editor.insertText(escapeShellArg(pathStr, dialect) + ' ');
+    const prefix = this.#leadingSpacePrefix();
+    this.#editor.insertText(prefix + escapeShellArg(pathStr, dialect) + ' ');
     this.#historyIndex = -1;
+    this.#hidden = false;
+  }
+
+  getCursorOffset() {
+    return this.#editor.getCursorOffset();
+  }
+
+  replaceRange(startOffset, endOffset, replacement) {
+    const text = this.#editor.getText();
+    const start = Math.max(0, Math.min(startOffset, text.length));
+    const end = Math.max(start, Math.min(endOffset, text.length));
+    const nextText = text.slice(0, start) + replacement + text.slice(end);
+    this.#editor.setText(nextText, { recordUndo: true, cursorToEnd: false });
+    this.#editor.setCursorFromOffset(start + replacement.length);
+    this.#historyIndex = -1;
+    this.#hidden = false;
   }
 
   /**
    * Handle a key event while command line is focused.
-   * Returns `{ action: 'none' | 'blur' | 'confirm-execute' | 'insert-dir-picker', command? }`.
+   * Returns `{ action: 'none' | 'blur' | 'help' | 'confirm-execute' | 'insert-dir-picker' | 'insert-mcd' | 'insert-bookmark' | 'open-history' | 'complete' | 'quit', command? }`.
    */
   handleKey(ev) {
     if (!ev) return { action: 'none' };
+    const hasCtrlOrAlt = Boolean(ev.ctrl || ev.alt);
 
-    // Tab returns to file list preserving text & cursor
+    // F1 opens command-line help; F3 opens history; F4 opens Job menu; F5 triggers completion; F9 is disabled in cmdline mode
+    if (ev.key === 'f1') {
+      return { action: 'help' };
+    }
+    if (ev.key === 'f3') {
+      return { action: 'open-history' };
+    }
+    if (ev.key === 'f4') {
+      return { action: 'open-job' };
+    }
+    if (ev.key === 'f5') {
+      return { action: 'complete' };
+    }
+    if (ev.key === 'f9') {
+      return { action: 'none' };
+    }
+
+    // Tab returns to file list preserving current command text & cursor
     if (ev.key === 'tab' && !ev.ctrl && !ev.alt) {
       this.#focused = false;
       return { action: 'blur' };
     }
 
-    // Esc returns to file list (preserving text if non-empty)
+    // Esc clears command line and exits command-line mode
     if (ev.key === 'escape') {
+      this.clear();
       this.#focused = false;
       return { action: 'blur' };
     }
 
-    // Ctrl+U / Alt+U clears command line
-    if (ev.key === 'u' && (ev.ctrl || ev.alt)) {
+    // Ctrl/Alt+U (including Ctrl+Shift, Alt+Shift, Ctrl+Alt) clears command line
+    if (ev.key === 'u' && hasCtrlOrAlt) {
       this.clear();
       return { action: 'none' };
     }
 
-    // F10 / Ctrl+G / Alt+G invokes Dir Picker to insert path
-    if (ev.key === 'f10' || (ev.key === 'g' && (ev.ctrl || ev.alt))) {
+    // F10 / Ctrl|Alt+T opens MCD tree picker to insert path
+    if (ev.key === 'f10' || (ev.key === 't' && hasCtrlOrAlt)) {
+      return { action: 'insert-mcd' };
+    }
+    // F11 / Ctrl|Alt+B opens Bookmarks to insert path
+    if (ev.key === 'f11' || (ev.key === 'b' && hasCtrlOrAlt)) {
+      return { action: 'insert-bookmark' };
+    }
+    // F12 / Ctrl|Alt+Q quits
+    if (ev.key === 'f12' || (ev.key === 'q' && hasCtrlOrAlt)) {
+      return { action: 'quit' };
+    }
+
+    // Ctrl|Alt+G invokes Dir Picker to insert path
+    if (ev.key === 'g' && hasCtrlOrAlt) {
       return { action: 'insert-dir-picker' };
     }
 
-    // Universal newline: Shift/Alt/Ctrl+Enter or Ctrl/Alt+J (including combined modifiers)
-    if ((ev.key === 'enter' && (ev.shift || ev.alt || ev.ctrl)) || (ev.key === 'j' && (ev.ctrl || ev.alt))) {
+    // Ctrl|Alt+H (including Ctrl+Shift+H etc.) or Any+Up / Any+Down opens command history modal (plain Shift+H types 'H')
+    if ((ev.key === 'h' && hasCtrlOrAlt)
+      || ((ev.key === 'up' || ev.key === 'down') && (ev.shift || ev.ctrl || ev.alt))) {
+      return { action: 'open-history' };
+    }
+
+    // Ctrl|Alt+J (including Ctrl+Shift+J etc.) opens Job menu (plain Shift+J types 'J')
+    if (ev.key === 'j' && hasCtrlOrAlt) {
+      return { action: 'open-job' };
+    }
+
+    // Ctrl|Alt+S (including Ctrl+Shift+S etc.) saves current command line to Job menu (plain Shift+S types 'S')
+    if (ev.key === 's' && hasCtrlOrAlt) {
+      return { action: 'save-job' };
+    }
+
+    // Universal newline: Shift/Alt/Ctrl+Enter (including legacy Ctrl+J/LF 0x0A parsed as Ctrl+Enter)
+    if (ev.key === 'enter' && (ev.shift || ev.alt || ev.ctrl)) {
       this.#editor.insertNewline();
       this.#historyIndex = -1;
       return { action: 'none' };

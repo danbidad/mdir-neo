@@ -596,11 +596,13 @@ export async function openViewer(registry, location, {
     },
 
     // The starting match offset is inclusive in both directions.
-    find({keyword, from, direction = 'forward', mode: requestedMode, signal} = {}) {
+    find({keyword, from, direction = 'forward', mode: requestedMode, caseSensitive = false, signal} = {}) {
       return run(async operationSignal => {
         const backward = direction === 'backward';
         const hex = (requestedMode ?? mode) === 'hex';
-        const pattern = hex ? hexKeyword(keyword) : Array.from(String(keyword ?? ''));
+        const foldCase = !hex && !caseSensitive;
+        const rawKeyword = String(keyword ?? '');
+        const pattern = hex ? hexKeyword(keyword) : Array.from(foldCase ? rawKeyword.toLowerCase() : rawKeyword);
         lastMatch = undefined;
         if (!pattern.length) return null;
         const start = clamp(integer(from, backward ? size : position), 0, size);
@@ -612,7 +614,7 @@ export async function openViewer(registry, location, {
           for (const token of block) {
             history[index] = token;
             index = (index + 1) % history.length;
-            if (!advance(token.text)) continue;
+            if (!advance(foldCase ? token.text.toLowerCase() : token.text)) continue;
             const first = backward ? token : history[index];
             const last = backward ? history[index] : token;
             if (backward && first.offset > start) continue;

@@ -43,6 +43,14 @@ test('recognizes navigation, control bytes, and printable characters', () => {
   }
   assert.deepEqual(keys('\x08\x7f\r\n\t' + csi + 'Z ').map(({ key }) => key),
     ['backspace', 'backspace', 'enter', 'enter', 'tab', 'tab', 'space']);
+  assert.equal(keys('\r')[0].ctrl, false);
+  assert.equal(keys('\n')[0].ctrl, true);
+  assert.deepEqual(keys(csi + '27;5;13~')[0], {
+    key: 'enter', text: '', raw: csi + '27;5;13~', ctrl: true, alt: false, shift: false, meta: false,
+  });
+  assert.deepEqual(keys(csi + '27;2;13~')[0], {
+    key: 'enter', text: '', raw: csi + '27;2;13~', ctrl: false, alt: false, shift: true, meta: false,
+  });
   assert.equal(keys('\x0c')[0].ctrl, true);
   assert.equal(keys('\x0c')[0].key, 'l');
   assert.equal(keys('X')[0].shift, true);
@@ -78,5 +86,8 @@ test('TerminalInput decodes split UTF-8 and escape sequences and releases termin
   assert.deepEqual(events.map(key => key.key), ['한', '글', 'f12', 'focus-out', 'focus-in']);
   terminal.dispose();
   assert.deepEqual(rawMode, [true, false]);
-  assert.deepEqual(writes, [csi + '?2004h' + csi + '?1004h', csi + '?1004l' + csi + '?2004l']);
+  assert.deepEqual(writes, [
+    csi + '?2004h' + csi + '?1004h' + csi + '>4;2m' + csi + '>1u',
+    csi + '<u' + csi + '>4;0m' + csi + '?1004l' + csi + '?2004l',
+  ]);
 });

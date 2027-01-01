@@ -6,7 +6,7 @@ const execFileAsync = promisify(execFile);
 
 const PROBE_TOOLS = [
   'pdftotext', 'pdfinfo', 'pdftoppm', 'mutool',
-  'chafa', 'viu', 'ffmpeg', 'magick',
+  'chafa', 'viu', 'ffmpeg', 'ffprobe', 'magick',
   '7z', 'tar', 'xz', 'bzip2', 'unrar',
   'vim', 'nvim', 'nano', 'less', 'mpv', 'ffplay',
 ];
@@ -55,6 +55,7 @@ export function buildInstallHint(tool, platform = process.platform) {
     pdftoppm: 'winget install oschwartz10612.Poppler',
     mutool: 'winget install ArtifexSoftware.MuPDF',
     chafa: 'scoop install chafa',
+    ffmpeg: 'winget install Gyan.FFmpeg',
     '7z': 'winget install 7zip.7zip',
     unrar: 'winget install RARLab.WinRAR',
   };
@@ -63,6 +64,7 @@ export function buildInstallHint(tool, platform = process.platform) {
     pdftoppm: 'brew install poppler',
     mutool: 'brew install mupdf-tools',
     chafa: 'brew install chafa',
+    ffmpeg: 'brew install ffmpeg',
     '7z': 'brew install p7zip',
     unrar: 'brew install rar',
   };
@@ -71,6 +73,7 @@ export function buildInstallHint(tool, platform = process.platform) {
     pdftoppm: 'sudo apt install poppler-utils',
     mutool: 'sudo apt install mupdf-tools',
     chafa: 'sudo apt install chafa',
+    ffmpeg: 'sudo apt install ffmpeg',
     '7z': 'sudo apt install p7zip-full',
     unrar: 'sudo apt install unrar',
   };
@@ -109,6 +112,16 @@ export async function detectEnvironment({
   defaultAssociations['.pdf'] = [{ name: '내장 PDF 뷰어', command: 'internal:pdf', mode: 'internal' }];
   if (hasGui) {
     defaultAssociations['.pdf'].push({ name: 'OS 기본 앱으로 열기', command: 'gui:open', mode: 'gui' });
+  }
+
+  const videoExts = ['.mp4', '.mkv', '.avi', '.mov', '.webm', '.wmv', '.flv', '.m4v', '.ts'];
+  for (const ext of videoExts) {
+    const runners = [];
+    if (hasGui) runners.push({ name: 'OS 기본 앱으로 열기', command: 'gui:open', mode: 'gui' });
+    if (tools.mpv) runners.push({ name: 'mpv 재생', command: 'mpv {{file}}', mode: 'terminal' });
+    else if (tools.ffplay) runners.push({ name: 'ffplay 재생', command: 'ffplay -autoexit {{file}}', mode: 'terminal' });
+    runners.push({ name: '내장 동영상 미리보기', command: 'internal:video', mode: 'internal' });
+    defaultAssociations[ext] = runners;
   }
 
   if (hasSound) {

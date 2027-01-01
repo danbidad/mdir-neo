@@ -131,7 +131,7 @@ export class SetupController {
           { label: '파일 작업', value: 'Any+C 복사 · X 잘라내기 · V 붙여넣기 · M 이동 · D 삭제 · R 이름변경 · K 폴더생성' },
           { label: '보기·편집·압축', value: 'Any+P/F3 보기 · Any+E/F4 편집 · Any+A 압축  F9 풀다운 메뉴 · Any+I 속성' },
           { label: '탐색·작업공간', value: 'Any+T/F10 MCD · Any+G 경로 · ~ 홈 · Any+1~7 북마크 · Any+9 압축 · Any+0 SFTP' },
-          { label: '명령·메뉴', value: 'Tab 명령어모드 · , 파일명삽입 · Any+J Job · Any+Y mY menu · Any+O 셋업 · F12/Any+Q 종료' },
+          { label: '명령·메뉴', value: ': 명령어모드 · ,/" 파일명삽입 · Any+J Job · Any+Y mY menu · Any+O 셋업 · F12/Any+Q 종료' },
         ];
       case 'mcd':
         return [

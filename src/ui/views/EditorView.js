@@ -267,18 +267,18 @@ export function renderEditorView(screen, editor, theme, { ascii = false, noColor
   // Unsaved confirm modal
   if (editor.unsavedConfirm) {
     const boxW = Math.min(width - 4, 48);
-    const boxH = 7;
+    const boxH = 8;
     const bx = Math.floor((width - boxW) / 2);
     const by = Math.floor((height - boxH) / 2);
     screen.drawBox({ x: bx, y: by, width: boxW, height: boxH }, {
       fillStyle: { fg: theme.modalFg, bg: theme.modalBg },
       borderStyle: { fg: theme.modalBorder, bg: theme.modalBg },
-      boxType: 'double',
-      title: '저장하지 않은 변경',
-      titleStyle: { fg: theme.modalTitleFg, bg: theme.modalTitleBg ?? theme.modalBg, bold: true },
+      boxType: 'single',
+      title: 'Unsaved Changes',
+      titleStyle: { fg: theme.modalTitleFg, bg: theme.modalTitleBg ?? theme.modalBg, bold: true, inverse: Boolean(noColor) },
       ascii,
     });
-    screen.drawText(bx + 2, by + 2, '변경 사항을 저장하고 닫을까요?', { fg: theme.modalFg, bg: theme.modalBg }, boxW - 4);
+    screen.drawText(bx + 2, by + 3, '변경 사항을 저장하고 닫을까요?', { fg: theme.modalFg, bg: theme.modalBg }, boxW - 4);
     const btns = ['[Y] 저장', '[N] 저장 안 함', '[Esc] 취소'];
     let x = bx + 3;
     for (let i = 0; i < btns.length; i++) {
@@ -286,7 +286,7 @@ export function renderEditorView(screen, editor, theme, { ascii = false, noColor
       const st = active
         ? { fg: theme.modalButtonActiveFg, bg: theme.modalButtonActiveBg, bold: true, inverse: Boolean(noColor) }
         : { fg: theme.modalButtonFg, bg: theme.modalButtonBg };
-      screen.drawText(x, by + 4, ` ${btns[i]} `, st, boxW - 4);
+      screen.drawText(x, by + 5, ` ${btns[i]} `, st, boxW - 4);
       x += btns[i].length + 4;
     }
     return null;

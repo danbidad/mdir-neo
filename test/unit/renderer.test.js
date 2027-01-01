@@ -5,7 +5,7 @@ import { sgrTransition, resolveColorMode, shouldUseVsCodeCyanBg, VGA_PALETTE, SY
 import { ScreenBuffer } from '../../src/renderer/screen-buffer.js';
 import { ScreenRenderer } from '../../src/renderer/screen-renderer.js';
 import { buildCurtainFrame, playOpenCurtain, playCloseCurtain, shouldAnimate } from '../../src/renderer/curtain-animation.js';
-import { entryPrefixSymbol, renderMainScreen } from '../../src/ui/views/MainScreenView.js';
+import { entryPrefixSymbol, formatCmdPrompt, renderMainScreen, selectMainFunctionKeys } from '../../src/ui/views/MainScreenView.js';
 import { renderMcdView } from '../../src/ui/views/McdSpatialView.js';
 import { renderConfirmModal } from '../../src/ui/modals/CommonModals.js';
 import { CommandLineController } from '../../src/core/cmdline-controller.js';
@@ -198,9 +198,108 @@ test('mdir theme matches reference screenshots and disables inverse double-flip 
   assert.equal(mainBuf.getCell(1, 23).bg, 'cyan');
   assert.equal(mainBuf.getCell(1, 23).fg, 'whiteBright');
   const footerLine = mainBuf.toPlainLines()[23];
-  const f10Col = footerLine.indexOf('F10=MCD');
-  assert.ok(f10Col > 0);
-  assert.equal(mainBuf.getCell(f10Col, 23).fg, 'yellowBright');
+  // At 80 columns, show up to │Tab=명령줄 so filenames keep generous room
+  assert.ok(footerLine.endsWith('│Tab=명령줄'));
+  assert.equal(footerLine.includes('Any+J=Job'), false);
+  // Left size field is fixed to 13 columns; partition divider sits at col 13 in black, time divider at col 28
+  assert.equal(mainBuf.getCell(13, 23).char, '│');
+  assert.equal(mainBuf.getCell(13, 23).fg, 'black');
+  assert.equal(mainBuf.getCell(28, 23).char, '│');
+  assert.equal(mainBuf.getCell(28, 23).fg, 'black');
+  const rightStart80 = 80 - 11; // │(1) Tab(3) =(1) 명령줄(6) = 11 cells
+  assert.equal(mainBuf.getCell(rightStart80, 23).char, '│');
+  assert.equal(mainBuf.getCell(rightStart80, 23).fg, 'black');
+  assert.equal(mainBuf.getCell(rightStart80 + 1, 23).char, 'T');
+  assert.equal(mainBuf.getCell(rightStart80 + 1, 23).fg, 'yellowBright');
+  assert.equal(mainBuf.getCell(rightStart80 + 4, 23).char, '=');
+  assert.equal(mainBuf.getCell(rightStart80 + 4, 23).fg, 'black');
+
+  // GB+ file: size omits lowest comma (12,123,123123 -> 13 cols) and date/time keeps - and :
+  const gbBuf = new ScreenBuffer(80, 24);
+  renderMainScreen(gbBuf, {
+    pathText: 'C:\\WORK',
+    visibleEntries: [
+      { name: 'HUGE.ISO', kind: 'file', size: 12123123123, mtimeMs: new Date(2026, 11, 31, 9, 5).getTime() },
+    ],
+    cursor: 0,
+    selection: new Set(),
+    sort: { mode: 'name', descending: false },
+    columnMode: 'auto',
+    scheme: 'local',
+    cmdline: { visible: false, focused: false },
+  }, theme);
+  const gbFooter = gbBuf.toPlainLines()[23];
+  assert.equal(gbFooter.slice(0, 29), '12,123,123123│26-12-31 09:05│');
+  assert.equal(gbBuf.getCell(13, 23).char, '│');
+  assert.equal(gbBuf.getCell(28, 23).char, '│');
+
+  // 100GB+ file: expands size field naturally beyond 13 cols without truncating digits
+  const hugeBuf = new ScreenBuffer(80, 24);
+  renderMainScreen(hugeBuf, {
+    pathText: 'C:\\WORK',
+    visibleEntries: [
+      { name: 'BACKUP.IMG', kind: 'file', size: 123456789012, mtimeMs: new Date(2026, 11, 31, 9, 5).getTime() },
+    ],
+    cursor: 0,
+    selection: new Set(),
+    sort: { mode: 'name', descending: false },
+    columnMode: 'auto',
+    scheme: 'local',
+    cmdline: { visible: false, focused: false },
+  }, theme);
+  const hugeFooter = hugeBuf.toPlainLines()[23];
+  assert.equal(hugeFooter.slice(0, 30), '123,456,789012│26-12-31 09:05│');
+
+  // At 90 columns, reveal Any+J=Job; at 103+ columns, reveal Any+O=Option too
+  const wide90 = new ScreenBuffer(90, 24);
+  renderMainScreen(wide90, {
+    pathText: 'C:\\WORK',
+    visibleEntries: [
+      { name: 'README.TXT', kind: 'file', size: 120, mtimeMs: Date.now() },
+    ],
+    cursor: 0,
+    selection: new Set(),
+    sort: { mode: 'name', descending: false },
+    columnMode: 'auto',
+    scheme: 'local',
+    cmdline: { visible: false, focused: false },
+  }, theme);
+  const footer90 = wide90.toPlainLines()[23];
+  assert.ok(footer90.endsWith('│Tab=명령줄│Any+J=Job'));
+  assert.equal(footer90.includes('Any+O=Option'), false);
+
+  const wide105 = new ScreenBuffer(105, 24);
+  renderMainScreen(wide105, {
+    pathText: 'C:\\WORK',
+    visibleEntries: [
+      { name: 'README.TXT', kind: 'file', size: 120, mtimeMs: Date.now() },
+    ],
+    cursor: 0,
+    selection: new Set(),
+    sort: { mode: 'name', descending: false },
+    columnMode: 'auto',
+    scheme: 'local',
+    cmdline: { visible: false, focused: false },
+  }, theme);
+  const footer105 = wide105.toPlainLines()[23];
+  assert.ok(footer105.endsWith('│Tab=명령줄│Any+J=Job│Any+O=Option'));
+  const rightStart = 105 - 34;
+  assert.equal(wide105.getCell(rightStart + 12, 23).char, 'A');
+  assert.equal(wide105.getCell(rightStart + 12, 23).fg, 'yellowBright');
+  assert.equal(wide105.getCell(rightStart + 17, 23).char, '=');
+  assert.equal(wide105.getCell(rightStart + 17, 23).fg, 'black');
+  assert.equal(wide105.getCell(rightStart + 18, 23).char, 'J');
+  assert.equal(wide105.getCell(rightStart + 18, 23).fg, 'red');
+  assert.equal(wide105.getCell(rightStart + 18, 23).bold, true);
+  assert.equal(wide105.getCell(rightStart + 19, 23).fg, 'black');
+  assert.equal(wide105.getCell(rightStart + 22, 23).char, 'A');
+  assert.equal(wide105.getCell(rightStart + 22, 23).fg, 'yellowBright');
+  assert.equal(wide105.getCell(rightStart + 27, 23).char, '=');
+  assert.equal(wide105.getCell(rightStart + 27, 23).fg, 'black');
+  assert.equal(wide105.getCell(rightStart + 28, 23).char, 'O');
+  assert.equal(wide105.getCell(rightStart + 28, 23).fg, 'red');
+  assert.equal(wide105.getCell(rightStart + 26, 23).bold, true);
+  assert.equal(wide105.getCell(rightStart + 27, 23).fg, 'black');
 
   // MCD screen: blueBright bg, whiteBright tree/dirs, whiteBright header/footer with red highlights
   const mcdBuf = new ScreenBuffer(80, 24);
@@ -226,7 +325,7 @@ test('mdir theme matches reference screenshots and disables inverse double-flip 
   assert.equal(mcdBuf.getCell(1, 23).bg, 'whiteBright');
   assert.equal(mcdBuf.getCell(1, 23).fg, 'red');
 
-  // Popup modal: cyan bg, whiteBright border/title bg, black title fg, no inverse flip
+  // Popup modal: magenta bg (same as intro modal), plain top border, full-width whiteBright title bar on row 1, black title fg, no inverse flip
   const modalBuf = new ScreenBuffer(80, 24);
   renderConfirmModal(modalBuf, {
     title: 'Mdir III',
@@ -234,10 +333,13 @@ test('mdir theme matches reference screenshots and disables inverse double-flip 
     buttons: ['OK', 'Cancel'],
     focus: 0,
   }, theme, { noColor: false });
-  assert.equal(modalBuf.getCell(21, 10).bg, 'cyan');
-  assert.equal(modalBuf.getCell(21, 10).fg, 'whiteBright');
-  assert.equal(modalBuf.getCell(38, 8).bg, 'whiteBright');
-  assert.equal(modalBuf.getCell(38, 8).fg, 'black');
+  assert.equal(modalBuf.getCell(38, 8).bg, 'magenta');
+  assert.equal(modalBuf.getCell(38, 8).fg, 'whiteBright');
+  assert.equal(modalBuf.getCell(20, 9).bg, 'whiteBright');
+  assert.equal(modalBuf.getCell(38, 9).bg, 'whiteBright');
+  assert.equal(modalBuf.getCell(38, 9).fg, 'black');
+  assert.equal(modalBuf.getCell(21, 11).bg, 'magenta');
+  assert.equal(modalBuf.getCell(21, 11).fg, 'whiteBright');
   assert.equal(modalBuf.getCell(24, 14).bg, 'whiteBright');
   assert.equal(modalBuf.getCell(24, 14).fg, 'black');
   assert.equal(modalBuf.getCell(24, 14).inverse, false);
@@ -279,7 +381,7 @@ test('VS Code terminal darkens only cyan bg (#007d7d) so whiteBright and yellowB
   // Foreground colors stay authentic yellowBright / whiteBright
   const theme = resolveTheme('mdir');
   assert.equal(theme.functionKeyNumFg, 'yellowBright');
-  assert.equal(theme.functionKeyLabelFg, 'whiteBright');
+  assert.equal(theme.functionKeyLabelFg, 'black');
 
   // Inside VS Code: cyan background becomes #007d7d (contrast 4.97 whiteBright / 4.65 yellowBright)
   const sgrBg = sgrTransition(null, { fg: 'yellowBright', bg: 'cyan', bold: false, inverse: false, underline: false }, false, true, true);
@@ -515,4 +617,198 @@ test('MainScreenView keeps auto column count unchanged when Tab opens or expands
     cmdline: cmd,
   }, theme);
   assert.equal(countVerticalDividers(cmdBuf), 0, 'opening 3-line cmdline must keep 1 column instead of jumping to 2');
+});
+
+test('dialog title bar highlights titleHotkey alphabet letter in red on white title bar', () => {
+  const theme = resolveTheme('mdir');
+  const buf = new ScreenBuffer(80, 24);
+  renderConfirmModal(buf, {
+    title: 'Make Directory',
+    titleHotkey: 'K',
+    lines: ['Enter folder name'],
+    buttons: ['OK', 'Cancel'],
+    focus: 0,
+  }, theme, { noColor: false });
+
+  const lines = buf.toPlainLines();
+  const titleRow = lines.findIndex(line => line.includes('Make Directory'));
+  assert.ok(titleRow >= 0, 'title row must be rendered');
+  let kCol = -1;
+  let mCol = -1;
+  for (let x = 0; x < 80; x++) {
+    if (buf.getCell(x, titleRow).char === 'M' && buf.getCell(x + 1, titleRow).char === 'a') {
+      mCol = x;
+      kCol = x + 2; // 'k' in 'Make'
+      break;
+    }
+  }
+  assert.ok(mCol > 0 && kCol > 0);
+  assert.equal(buf.getCell(mCol, titleRow).fg, 'black');
+  assert.equal(buf.getCell(mCol, titleRow).bg, 'whiteBright');
+  assert.equal(buf.getCell(kCol, titleRow).char, 'k');
+  assert.equal(buf.getCell(kCol, titleRow).fg, 'red');
+  assert.equal(buf.getCell(kCol, titleRow).bg, 'whiteBright');
+  assert.equal(buf.getCell(kCol, titleRow).bold, true);
+});
+
+test('formatCmdPrompt uses DOS drive prompt on Windows, % on macOS, $ on Linux, and ssh:host$ on SFTP', () => {
+  assert.equal(formatCmdPrompt({ scheme: 'local', rootId: 'd:\\', path: 'd:\\Work' }, 'win32'), 'D:> ');
+  assert.equal(formatCmdPrompt({ scheme: 'local', rootId: '/', path: '/home/user' }, 'linux'), '$ ');
+  assert.equal(formatCmdPrompt({ scheme: 'local', rootId: '/', path: '/Users/user' }, 'darwin'), '% ');
+  assert.equal(formatCmdPrompt({ scheme: 'sftp', rootId: 'alice@prod-web:22', path: '/var' }, 'win32'), 'ssh:prod-web$ ');
+  assert.equal(formatCmdPrompt({ scheme: 'sftp', rootId: 'srv', path: '/var' }, 'win32'), 'ssh:srv$ ');
+});
+
+test('selectMainFunctionKeys uses variable widths and hides F12..F2 in file mode and F9..F3 in command-line mode', () => {
+  const nums = (w, cmdFocused) => selectMainFunctionKeys(w, { cmdFocused }).map(([n]) => n);
+
+  // File list mode (total 12 items = 83 cols): drops F12 -> F11 -> F10 -> ... one by one as width narrows
+  assert.deepEqual(nums(83, false), ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12']);
+  assert.deepEqual(nums(82, false), ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11']);
+  assert.deepEqual(nums(75, false), ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10']);
+  assert.deepEqual(nums(66, false), ['1', '2', '3', '4', '5', '6', '7', '8', '9']);
+  assert.deepEqual(nums(59, false), ['1', '2', '3', '4', '5', '6', '7', '8']);
+  assert.deepEqual(nums(53, false), ['1', '2', '3', '4', '5', '6', '7']);
+
+  // Command-line mode (total 12 items = 61 cols): drops F9 -> F8 -> F7 -> F6 -> F2 -> F12 -> F11 -> F10 -> F1 -> F5 -> F4 -> F3
+  assert.deepEqual(nums(61, true), ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12']);
+  assert.deepEqual(nums(59, true), ['1', '2', '3', '4', '5', '6', '7', '8', '10', '11', '12']);
+  assert.deepEqual(nums(57, true), ['1', '2', '3', '4', '5', '6', '7', '10', '11', '12']);
+  assert.deepEqual(nums(55, true), ['1', '2', '3', '4', '5', '6', '10', '11', '12']);
+  assert.deepEqual(nums(53, true), ['1', '2', '3', '4', '5', '10', '11', '12']);
+  assert.deepEqual(nums(51, true), ['1', '3', '4', '5', '10', '11', '12']);
+  assert.deepEqual(nums(44, true), ['1', '3', '4', '5', '10', '11']);
+  assert.deepEqual(nums(35, true), ['1', '3', '4', '5', '10']);
+  assert.deepEqual(nums(28, true), ['1', '3', '4', '5']);
+  assert.deepEqual(nums(22, true), ['3', '4', '5']);
+  assert.deepEqual(nums(14, true), ['3', '4']);
+  assert.deepEqual(nums(13, true), ['3']);
+  assert.deepEqual(nums(9, true), ['3']);
+
+  // Render check at 83 cols in file mode: all 12 English labels fit without truncation with hotkey highlights
+  const theme = resolveTheme('mdir');
+  const fileBuf = new ScreenBuffer(83, 20);
+  renderMainScreen(fileBuf, {
+    location: { scheme: 'local', path: '/work', rootId: '/' },
+    displayPath: '/work',
+    visibleEntries: [{ name: 'a.txt', path: '/work/a.txt', kind: 'file', size: 10 }],
+    cursor: 0,
+    selection: new Set(),
+  }, theme);
+  const fileTopBar = fileBuf.toPlainLines()[0];
+  assert.equal(fileTopBar, 'F1help?│2Rename│3Preview│4Edit│5copY│6Move│7mKdir│8DEL│9menU│10Tree│11Bookmk│12Quit');
+  const qIdx = fileTopBar.indexOf('?');
+  assert.equal(fileBuf.getCell(qIdx, 0).fg, 'red');
+  assert.equal(fileBuf.getCell(qIdx, 0).bold, true);
+  const pIdx = fileTopBar.indexOf('Preview');
+  assert.equal(fileBuf.getCell(pIdx, 0).fg, 'red');
+  assert.equal(fileBuf.getCell(pIdx, 0).bold, true);
+  const yIdx = fileTopBar.indexOf('copY') + 3;
+  assert.equal(fileBuf.getCell(yIdx, 0).fg, 'red');
+  assert.equal(fileBuf.getCell(yIdx, 0).bold, true);
+  const uIdx = fileTopBar.indexOf('menU') + 3;
+  assert.equal(fileBuf.getCell(uIdx, 0).fg, 'red');
+  assert.equal(fileBuf.getCell(uIdx, 0).bold, true);
+  const tIdx = fileTopBar.indexOf('Tree');
+  assert.equal(fileBuf.getCell(tIdx, 0).fg, 'red');
+  assert.equal(fileBuf.getCell(tIdx, 0).bold, true);
+  const dIdx = fileTopBar.indexOf('8DEL') + 1;
+  for (let offset = 0; offset < 3; offset++) {
+    assert.equal(fileBuf.getCell(dIdx + offset, 0).fg, 'red');
+    assert.equal(fileBuf.getCell(dIdx + offset, 0).bold, true);
+  }
+
+  // Render check at 62 cols in command-line mode: fits all items without truncation and highlights uppercase letters in red
+  const cmdline = new CommandLineController();
+  cmdline.focus();
+  const buf = new ScreenBuffer(62, 20);
+  renderMainScreen(buf, {
+    location: { scheme: 'local', path: '/work', rootId: '/' },
+    displayPath: '/work',
+    visibleEntries: [{ name: 'a.txt', path: '/work/a.txt', kind: 'file', size: 10 }],
+    cursor: 0,
+    selection: new Set(),
+    cmdline,
+  }, theme);
+  const topBar = buf.toPlainLines()[0];
+  assert.match(topBar, /F1help/);
+  assert.match(topBar, /3History/);
+  assert.match(topBar, /4Job/);
+  assert.match(topBar, /5select/);
+  assert.match(topBar, /10Tree/);
+  assert.match(topBar, /11Bookmk/);
+  assert.match(topBar, /12Quit/);
+  assert.equal(topBar.includes('9menU'), false);
+  // Lowercase help/select are NOT highlighted; uppercase H/J/T/B/Q ARE red+bold
+  assert.equal(buf.getCell(topBar.indexOf('help'), 0).fg, theme.functionKeyLabelFg);
+  assert.equal(buf.getCell(topBar.indexOf('select'), 0).fg, theme.functionKeyLabelFg);
+  for (const word of ['History', 'Job', 'Tree', 'Bookmk', 'Quit']) {
+    const idx = topBar.indexOf(word);
+    assert.equal(buf.getCell(idx, 0).fg, 'red');
+    assert.equal(buf.getCell(idx, 0).bold, true);
+  }
+
+  // When extra width is available, Bookmk expands to full Bookmark
+  const wideFileBuf = new ScreenBuffer(85, 20);
+  renderMainScreen(wideFileBuf, {
+    location: { scheme: 'local', path: '/work', rootId: '/' },
+    displayPath: '/work',
+    visibleEntries: [{ name: 'a.txt', path: '/work/a.txt', kind: 'file', size: 10 }],
+    cursor: 0,
+    selection: new Set(),
+  }, theme);
+  const wideFileTopBar = wideFileBuf.toPlainLines()[0];
+  assert.equal(wideFileTopBar, 'F1help?│2Rename│3Preview│4Edit│5copY│6Move│7mKdir│8DEL│9menU│10Tree│11Bookmark│12Quit');
+  const bIdx = wideFileTopBar.indexOf('Bookmark');
+  assert.equal(wideFileBuf.getCell(bIdx, 0).fg, 'red');
+  assert.equal(wideFileBuf.getCell(bIdx, 0).bold, true);
+
+  const wideCmdBuf = new ScreenBuffer(63, 20);
+  renderMainScreen(wideCmdBuf, {
+    location: { scheme: 'local', path: '/work', rootId: '/' },
+    displayPath: '/work',
+    visibleEntries: [{ name: 'a.txt', path: '/work/a.txt', kind: 'file', size: 10 }],
+    cursor: 0,
+    selection: new Set(),
+    cmdline,
+  }, theme);
+  assert.match(wideCmdBuf.toPlainLines()[0], /11Bookmark/);
+});
+
+test('MainScreenView draws double-line top and bottom horizontal dividers with single-vertical junctions', () => {
+  const theme = resolveTheme('mdir');
+  const entries = Array.from({ length: 30 }, (_, i) => ({
+    kind: 'file',
+    name: `file-${i}.txt`,
+    path: `/work/file-${i}.txt`,
+    size: 10,
+  }));
+
+  const unicodeBuf = new ScreenBuffer(80, 20);
+  renderMainScreen(unicodeBuf, {
+    location: { scheme: 'local', path: '/work', rootId: '/' },
+    displayPath: '/work',
+    visibleEntries: entries,
+    cursor: 0,
+    selection: new Set(),
+    columnMode: 3,
+  }, theme);
+  const uLines = unicodeBuf.toPlainLines();
+  assert.match(uLines[2], /^═+╤═+╤═+$/);
+  assert.match(uLines[17], /^═+╧═+╧═+$/);
+  assert.equal([...uLines[3]].filter(ch => ch === '│').length, 2);
+
+  const asciiBuf = new ScreenBuffer(80, 20);
+  renderMainScreen(asciiBuf, {
+    location: { scheme: 'local', path: '/work', rootId: '/' },
+    displayPath: '/work',
+    visibleEntries: entries,
+    cursor: 0,
+    selection: new Set(),
+    columnMode: 3,
+  }, theme, { ascii: true });
+  const aLines = asciiBuf.toPlainLines();
+  assert.match(aLines[2], /^=+\+=+\+=+$/);
+  assert.match(aLines[17], /^=+\+=+\+=+$/);
+  assert.equal([...aLines[3]].filter(ch => ch === '|').length, 2);
 });

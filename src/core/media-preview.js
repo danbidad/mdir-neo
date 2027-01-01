@@ -9,9 +9,10 @@ import { getConfigPaths } from '../config/paths.js';
 const execFileAsync = promisify(execFile);
 
 export const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp']);
+export const VIDEO_EXTENSIONS = new Set(['.mp4', '.mkv', '.avi', '.mov', '.webm', '.wmv', '.flv', '.m4v', '.ts']);
 export const PDF_EXTENSIONS = new Set(['.pdf']);
 
-const IMG_HELPER_NAME = 'mdir-img-decode-v1';
+const IMG_HELPER_NAME = 'mdir-img-decode-v2';
 const CSC_CANDIDATES = ['Framework64', 'Framework'].map(dir =>
   path.win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'Microsoft.NET', dir, 'v4.0.30319', 'csc.exe'));
 
@@ -23,47 +24,91 @@ using System.IO;
 using System.Runtime.InteropServices;
 
 internal static class ImgDecode {
+    private static byte[] RenderRgb(Image src, int targetW, int targetH) {
+        using (var dst = new Bitmap(targetW, targetH, PixelFormat.Format24bppRgb)) {
+            using (var g = Graphics.FromImage(dst)) {
+                g.Clear(Color.Black);
+                g.CompositingQuality = CompositingQuality.HighQuality;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.SmoothingMode = SmoothingMode.HighQuality;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.DrawImage(src, 0, 0, targetW, targetH);
+            }
+            var rect = new Rectangle(0, 0, targetW, targetH);
+            var data = dst.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try {
+                int stride = Math.Abs(data.Stride);
+                byte[] rowBuf = new byte[stride];
+                byte[] rgb = new byte[targetW * targetH * 3];
+                int outPos = 0;
+                for (int y = 0; y < targetH; y++) {
+                    IntPtr rowPtr = new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride);
+                    Marshal.Copy(rowPtr, rowBuf, 0, stride);
+                    for (int x = 0; x < targetW; x++) {
+                        int i = x * 3;
+                        rgb[outPos++] = rowBuf[i + 2]; // R
+                        rgb[outPos++] = rowBuf[i + 1]; // G
+                        rgb[outPos++] = rowBuf[i];     // B
+                    }
+                }
+                return rgb;
+            } finally {
+                dst.UnlockBits(data);
+            }
+        }
+    }
+
     private static int Main(string[] args) {
         if (args.Length < 3) return 2;
         string filePath = args[0];
         int targetW, targetH;
         if (!int.TryParse(args[1], out targetW) || !int.TryParse(args[2], out targetH)) return 2;
         if (targetW < 1 || targetH < 1) return 2;
+        bool animMode = args.Length >= 4 && args[3] == "--anim";
+        int maxFrames = 60;
+        if (animMode && args.Length >= 5) {
+            int parsed;
+            if (int.TryParse(args[4], out parsed) && parsed > 1) maxFrames = Math.Min(parsed, 120);
+        }
         try {
             using (var src = Image.FromFile(filePath))
-            using (var dst = new Bitmap(targetW, targetH, PixelFormat.Format24bppRgb)) {
-                using (var g = Graphics.FromImage(dst)) {
-                    g.Clear(Color.Black);
-                    g.CompositingQuality = CompositingQuality.HighQuality;
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    g.SmoothingMode = SmoothingMode.HighQuality;
-                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                    g.DrawImage(src, 0, 0, targetW, targetH);
+            using (var stdout = Console.OpenStandardOutput()) {
+                if (!animMode) {
+                    byte[] rgb = RenderRgb(src, targetW, targetH);
+                    stdout.Write(rgb, 0, rgb.Length);
+                    stdout.Flush();
+                    return 0;
                 }
-                var rect = new Rectangle(0, 0, targetW, targetH);
-                var data = dst.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-                try {
-                    int stride = Math.Abs(data.Stride);
-                    byte[] rowBuf = new byte[stride];
-                    byte[] rgb = new byte[targetW * targetH * 3];
-                    int outPos = 0;
-                    for (int y = 0; y < targetH; y++) {
-                        IntPtr rowPtr = new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride);
-                        Marshal.Copy(rowPtr, rowBuf, 0, stride);
-                        for (int x = 0; x < targetW; x++) {
-                            int i = x * 3;
-                            rgb[outPos++] = rowBuf[i + 2]; // R
-                            rgb[outPos++] = rowBuf[i + 1]; // G
-                            rgb[outPos++] = rowBuf[i];     // B
-                        }
-                    }
-                    using (var stdout = Console.OpenStandardOutput()) {
-                        stdout.Write(rgb, 0, rgb.Length);
-                        stdout.Flush();
-                    }
-                } finally {
-                    dst.UnlockBits(data);
+                int totalFrames = 1;
+                try { totalFrames = src.GetFrameCount(FrameDimension.Time); } catch { totalFrames = 1; }
+                if (totalFrames <= 1) {
+                    byte[] hdr = BitConverter.GetBytes((uint)1);
+                    stdout.Write(hdr, 0, 4);
+                    stdout.Flush();
+                    return 0;
                 }
+                byte[] delayBytes = null;
+                try { delayBytes = src.GetPropertyItem(0x5100).Value; } catch { delayBytes = null; }
+                int outCount = Math.Min(totalFrames, maxFrames);
+                double stride = (double)totalFrames / outCount;
+                byte[] countHdr = BitConverter.GetBytes((uint)outCount);
+                stdout.Write(countHdr, 0, 4);
+                for (int i = 0; i < outCount; i++) {
+                    int fIdx = Math.Min(totalFrames - 1, (int)Math.Floor(i * stride));
+                    int delayMs = 100;
+                    if (delayBytes != null && (fIdx + 1) * 4 <= delayBytes.Length) {
+                        int cs = BitConverter.ToInt32(delayBytes, fIdx * 4);
+                        if (cs > 0) delayMs = cs * 10;
+                    }
+                    if (stride > 1.0) delayMs = (int)Math.Round(delayMs * stride);
+                    if (delayMs < 30) delayMs = 30;
+                    src.SelectActiveFrame(FrameDimension.Time, fIdx);
+                    byte[] rgb = RenderRgb(src, targetW, targetH);
+                    byte[] dHdr = BitConverter.GetBytes((uint)delayMs);
+                    stdout.Write(dHdr, 0, 4);
+                    stdout.Write(rgb, 0, rgb.Length);
+                }
+                stdout.Flush();
             }
             return 0;
         } catch {
@@ -75,6 +120,10 @@ internal static class ImgDecode {
 
 export function isImageFile(name = '') {
   return IMAGE_EXTENSIONS.has(path.extname(String(name)).toLowerCase());
+}
+
+export function isVideoFile(name = '') {
+  return VIDEO_EXTENSIONS.has(path.extname(String(name)).toLowerCase());
 }
 
 export function isPdfFile(name = '') {
@@ -569,10 +618,143 @@ export function encodeITerm2(fileBuffer, cols, rows) {
   return `\x1b]1337;File=inline=1;width=${cols};height=${rows};preserveAspectRatio=1:${b64}\x07`;
 }
 
+async function isLikelyAnimatedImage(filePath, meta) {
+  if (meta.format === 'GIF') return true;
+  if (meta.format !== 'WebP' && meta.format !== 'PNG') return false;
+  try {
+    const handle = await fs.open(filePath, 'r');
+    const buf = Buffer.alloc(Math.min(65536, meta.size || 65536));
+    try {
+      await handle.read(buf, 0, buf.length, 0);
+    } finally {
+      await handle.close();
+    }
+    if (meta.format === 'WebP' && buf.length >= 21 && buf.toString('ascii', 12, 16) === 'VP8X') {
+      return Boolean(buf[20] & 0x02);
+    }
+    if (meta.format === 'PNG') {
+      return buf.includes(Buffer.from('acTL', 'ascii'));
+    }
+  } catch {
+    // Ignore probe errors
+  }
+  return false;
+}
+
+async function decodeAnimatedFramesRgb(filePath, targetW, targetH, {
+  platform = process.platform,
+  envInfo = null,
+  cacheDir = null,
+  maxFrames = 60,
+} = {}) {
+  const frameBytes = targetW * targetH * 3;
+  const maxBuf = Math.max(8 * 1024 * 1024, (frameBytes + 4) * maxFrames + 1024);
+
+  // 1. Windows built-in .NET helper (handles animated GIF with per-frame delays)
+  if (platform === 'win32') {
+    try {
+      const resolvedCache = cacheDir ?? getConfigPaths({ platform }).cache;
+      const helper = await ensureImageHelperBinary(resolvedCache);
+      if (helper) {
+        const { stdout } = await execFileAsync(helper, [filePath, String(targetW), String(targetH), '--anim', String(maxFrames)], {
+          encoding: 'buffer',
+          maxBuffer: maxBuf,
+          timeout: 12000,
+          windowsHide: true,
+        });
+        if (stdout && stdout.length >= 4) {
+          const count = stdout.readUInt32LE(0);
+          if (count > 1) {
+            const frames = [];
+            let offset = 4;
+            for (let i = 0; i < count && offset + 4 + frameBytes <= stdout.length; i++) {
+              const delayMs = Math.max(30, stdout.readUInt32LE(offset));
+              offset += 4;
+              const rgb = new Uint8Array(stdout.buffer, stdout.byteOffset + offset, frameBytes);
+              offset += frameBytes;
+              frames.push({ rgb, delayMs });
+            }
+            if (frames.length > 1) return frames;
+          }
+        }
+      }
+    } catch {
+      // Fall through to ffmpeg
+    }
+  }
+
+  // 2. ffmpeg (handles animated WebP, APNG, GIF cross-platform)
+  if (envInfo?.tools?.ffmpeg) {
+    try {
+      let defaultDelayMs = 100;
+      if (envInfo?.tools?.ffprobe) {
+        try {
+          const { stdout: probeOut } = await execFileAsync(envInfo.tools.ffprobe, [
+            '-v', 'error', '-select_streams', 'v:0',
+            '-show_entries', 'stream=avg_frame_rate', '-of', 'default=nw=1:nk=1', filePath,
+          ], { timeout: 3000, windowsHide: true });
+          const m = /(\d+)\/(\d+)/.exec(probeOut.trim());
+          if (m && Number(m[1]) > 0 && Number(m[2]) > 0) {
+            const fps = Number(m[1]) / Number(m[2]);
+            if (fps >= 1 && fps <= 60) defaultDelayMs = Math.max(30, Math.round(1000 / fps));
+          }
+        } catch {
+          // Keep default 100ms
+        }
+      }
+      const { stdout } = await execFileAsync(envInfo.tools.ffmpeg, [
+        '-v', 'error', '-i', filePath,
+        '-vf', `scale=${targetW}:${targetH}:flags=bicubic`,
+        '-vsync', '0', '-frames:v', String(maxFrames),
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1',
+      ], {
+        encoding: 'buffer',
+        maxBuffer: maxBuf,
+        timeout: 12000,
+        windowsHide: true,
+      });
+      if (stdout && stdout.length >= frameBytes * 2) {
+        const count = Math.min(maxFrames, Math.floor(stdout.length / frameBytes));
+        const frames = [];
+        for (let i = 0; i < count; i++) {
+          const rgb = new Uint8Array(stdout.buffer, stdout.byteOffset + i * frameBytes, frameBytes);
+          frames.push({ rgb, delayMs: defaultDelayMs });
+        }
+        if (frames.length > 1) return frames;
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  return null;
+}
+
+function computeSixelGeometry({ metaW, metaH, maxCols, maxRows, cellSize, capW = 1920, capH = 1080 }) {
+  const ratio = metaW > 0 && metaH > 0 ? metaW / metaH : 16 / 9;
+  const cellPxW = cellSize?.width > 0 ? cellSize.width : 8;
+  const cellPxH = cellSize?.height > 0 ? cellSize.height : 16;
+  const availPxW = Math.min(maxCols * cellPxW, capW);
+  const availPxH = Math.max(6, Math.floor(Math.min(maxRows * cellPxH, capH) / 6) * 6);
+  const maxPxW = Math.min(metaW > 0 ? metaW : availPxW, availPxW);
+  const maxPxH = Math.min(metaH > 0 ? metaH : availPxH, availPxH);
+  let pxW = Math.max(8, Math.round(Math.min(maxPxW, maxPxH * ratio)));
+  let pxH = Math.max(6, Math.round(pxW / ratio));
+  if (pxH > maxPxH) {
+    pxH = Math.max(6, maxPxH);
+    pxW = Math.max(8, Math.round(pxH * ratio));
+  }
+  const sixelBandsH = Math.ceil(pxH / 6) * 6;
+  const graphicCols = Math.min(maxCols, Math.max(1, Math.ceil(pxW / cellPxW)));
+  const graphicRows = Math.min(maxRows, Math.max(1, Math.ceil(sixelBandsH / cellPxH)));
+  return { pxW, pxH, graphicCols, graphicRows };
+}
+
 /**
  * Build a real terminal image preview:
  * - Always produces a TrueColor half-block ('▀') cell grid as the universal base layer.
  * - On Sixel / Kitty / iTerm2 terminals, also produces a high-resolution graphic overlay.
+ * - For animated GIF / WebP / APNG, decodes multiple frames with delays for terminal playback.
  */
 export async function buildImagePreview(filePath, {
   width = 80,
@@ -580,6 +762,7 @@ export async function buildImagePreview(filePath, {
   envInfo = null,
   cacheDir = null,
   platform = process.platform,
+  cellSize = null,
 } = {}) {
   const meta = await readImageMetadata(filePath);
   const protocol = envInfo?.graphicsProtocol ?? 'ansi-block';
@@ -593,6 +776,43 @@ export async function buildImagePreview(filePath, {
   cols = Math.max(4, Math.min(maxCols, cols));
   cellRows = Math.max(2, Math.min(maxRows, cellRows));
 
+  // Check for animated image (GIF / animated WebP / APNG)
+  if (await isLikelyAnimatedImage(filePath, meta)) {
+    const useSixel = protocol === 'sixel';
+    const animGeom = useSixel
+      ? computeSixelGeometry({ metaW: meta.width, metaH: meta.height, maxCols, maxRows, cellSize, capW: 640, capH: 480 })
+      : null;
+    const decodeW = useSixel ? animGeom.pxW : cols;
+    const decodeH = useSixel ? animGeom.pxH : cellRows * 2;
+    const rawFrames = await decodeAnimatedFramesRgb(filePath, decodeW, decodeH, {
+      platform, envInfo, cacheDir, maxFrames: 60,
+    });
+    if (rawFrames && rawFrames.length > 1) {
+      const frames = rawFrames.map(f => {
+        const halfRgb = useSixel ? resizeRgb(f.rgb, decodeW, decodeH, cols, cellRows * 2) : f.rgb;
+        return {
+          cells: rgbToHalfBlockCells(halfRgb, cols, cellRows),
+          graphicSequence: useSixel ? encodeSixel(f.rgb, decodeW, decodeH) : null,
+          delayMs: f.delayMs,
+        };
+      });
+      return {
+        meta,
+        protocol,
+        cols,
+        cellRows,
+        graphicCols: useSixel ? animGeom.graphicCols : cols,
+        graphicRows: useSixel ? animGeom.graphicRows : cellRows,
+        cells: frames[0].cells,
+        graphicSequence: frames[0].graphicSequence,
+        clearSequence: null,
+        animated: true,
+        frames,
+        error: null,
+      };
+    }
+  }
+
   const halfRgb = await decodeImageRgb(filePath, cols, cellRows * 2, { platform, envInfo, cacheDir });
   if (!halfRgb) {
     return {
@@ -600,9 +820,13 @@ export async function buildImagePreview(filePath, {
       protocol,
       cols,
       cellRows,
+      graphicCols: null,
+      graphicRows: null,
       cells: null,
       graphicSequence: null,
       clearSequence: null,
+      animated: false,
+      frames: null,
       error: `${meta.format} 이미지를 디코딩할 수 없습니다. (ffmpeg 또는 ImageMagick 설치 시 모든 형식을 지원합니다)`,
     };
   }
@@ -610,19 +834,16 @@ export async function buildImagePreview(filePath, {
   const cells = rgbToHalfBlockCells(halfRgb, cols, cellRows);
   let graphicSequence = null;
   let clearSequence = null;
+  let graphicCols = cols;
+  let graphicRows = cellRows;
 
   if (protocol === 'sixel') {
-    const maxPxW = Math.min(meta.width > 0 ? meta.width : 960, Math.min(cols * 8, 960));
-    const maxPxH = Math.min(meta.height > 0 ? meta.height : 540, Math.min(cellRows * 16, 540));
-    let pxW = Math.max(8, Math.round(Math.min(maxPxW, maxPxH * ratio)));
-    let pxH = Math.max(6, Math.round(pxW / ratio));
-    if (pxH > maxPxH) {
-      pxH = Math.max(6, maxPxH);
-      pxW = Math.max(8, Math.round(pxH * ratio));
-    }
-    const sixelRgb = await decodeImageRgb(filePath, pxW, pxH, { platform, envInfo, cacheDir });
+    const geom = computeSixelGeometry({ metaW: meta.width, metaH: meta.height, maxCols, maxRows, cellSize });
+    const sixelRgb = await decodeImageRgb(filePath, geom.pxW, geom.pxH, { platform, envInfo, cacheDir });
     if (sixelRgb) {
-      graphicSequence = encodeSixel(sixelRgb, pxW, pxH);
+      graphicSequence = encodeSixel(sixelRgb, geom.pxW, geom.pxH);
+      graphicCols = geom.graphicCols;
+      graphicRows = geom.graphicRows;
     }
   } else if (protocol === 'kitty' && meta.format === 'PNG' && meta.size <= 8 * 1024 * 1024) {
     try {
@@ -646,10 +867,210 @@ export async function buildImagePreview(filePath, {
     protocol,
     cols,
     cellRows,
+    graphicCols,
+    graphicRows,
     cells,
     graphicSequence,
     clearSequence,
+    animated: false,
+    frames: null,
     error: null,
+  };
+}
+
+export function formatVideoDuration(seconds) {
+  const s = Math.max(0, Math.floor(Number(seconds) || 0));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+export function buildVideoTimestamps(duration, maxSteps = 20) {
+  const d = Number(duration) || 0;
+  if (d <= 1) return [0];
+  if (d <= 10) {
+    const count = Math.max(2, Math.floor(d));
+    return Array.from({ length: count }, (_, i) => i);
+  }
+  const steps = Math.max(2, Math.min(maxSteps, Math.floor(d)));
+  const span = d * 0.95;
+  return Array.from({ length: steps }, (_, i) => Number(((span * i) / (steps - 1)).toFixed(2)));
+}
+
+export async function probeVideoMetadata(filePath, { envInfo = null } = {}) {
+  const stat = await fs.stat(filePath);
+  const extFmt = path.extname(filePath).slice(1).toUpperCase() || 'VIDEO';
+  const base = { format: extFmt, codec: extFmt, width: 0, height: 0, duration: 0, size: stat.size };
+
+  if (envInfo?.tools?.ffprobe) {
+    try {
+      const { stdout } = await execFileAsync(envInfo.tools.ffprobe, [
+        '-v', 'error',
+        '-select_streams', 'v:0',
+        '-show_entries', 'format=duration:stream=width,height,codec_name',
+        '-of', 'json',
+        filePath,
+      ], { timeout: 5000, windowsHide: true });
+      const parsed = JSON.parse(stdout);
+      const stream = parsed.streams?.[0] ?? {};
+      const duration = Number(parsed.format?.duration) || 0;
+      return {
+        format: extFmt,
+        codec: String(stream.codec_name || extFmt).toUpperCase(),
+        width: Number(stream.width) || 0,
+        height: Number(stream.height) || 0,
+        duration,
+        size: stat.size,
+      };
+    } catch {
+      // Fall through to ffmpeg stderr probe
+    }
+  }
+
+  if (envInfo?.tools?.ffmpeg) {
+    try {
+      await execFileAsync(envInfo.tools.ffmpeg, ['-i', filePath], { timeout: 5000, windowsHide: true });
+    } catch (err) {
+      const info = String(err.stderr || '');
+      const durM = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(info);
+      const duration = durM ? Number(durM[1]) * 3600 + Number(durM[2]) * 60 + Number(durM[3]) : 0;
+      const vidM = /Video:\s*([a-zA-Z0-9_]+).*?,\s*(\d{2,5})x(\d{2,5})/.exec(info);
+      return {
+        format: extFmt,
+        codec: vidM ? vidM[1].toUpperCase() : extFmt,
+        width: vidM ? Number(vidM[2]) : 0,
+        height: vidM ? Number(vidM[3]) : 0,
+        duration,
+        size: stat.size,
+      };
+    }
+  }
+
+  return base;
+}
+
+export async function decodeVideoFramePreview(filePath, timestampSec, {
+  width = 80,
+  height = 24,
+  envInfo = null,
+  cellSize = null,
+  meta = null,
+  signal = null,
+} = {}) {
+  const ffmpeg = envInfo?.tools?.ffmpeg;
+  if (!ffmpeg) {
+    return {
+      timestamp: timestampSec,
+      cols: 0,
+      cellRows: 0,
+      graphicCols: null,
+      graphicRows: null,
+      cells: null,
+      graphicSequence: null,
+      error: '동영상 미리보기에는 ffmpeg가 필요합니다. (winget install Gyan.FFmpeg)',
+    };
+  }
+
+  const protocol = envInfo?.graphicsProtocol ?? 'ansi-block';
+  const maxCols = Math.max(8, width - 2);
+  const maxRows = Math.max(4, height - 2);
+  const metaW = meta?.width > 0 ? meta.width : 1280;
+  const metaH = meta?.height > 0 ? meta.height : 720;
+  const ratio = metaW / metaH;
+
+  let cols = Math.min(maxCols, Math.round(maxRows * 2 * ratio));
+  let cellRows = Math.min(maxRows, Math.max(2, Math.round(cols / (2 * ratio))));
+  cols = Math.max(4, Math.min(maxCols, cols));
+  cellRows = Math.max(2, Math.min(maxRows, cellRows));
+
+  const useSixel = protocol === 'sixel';
+  const geom = useSixel
+    ? computeSixelGeometry({ metaW, metaH, maxCols, maxRows, cellSize, capW: 960, capH: 540 })
+    : null;
+  const targetW = useSixel ? geom.pxW : cols;
+  const targetH = useSixel ? geom.pxH : cellRows * 2;
+  const expectedBytes = targetW * targetH * 3;
+
+  try {
+    const args = ['-v', 'error'];
+    if (timestampSec > 0) args.push('-ss', String(timestampSec));
+    args.push(
+      '-i', filePath,
+      '-frames:v', '1',
+      '-vf', `scale=${targetW}:${targetH}:flags=bicubic`,
+      '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1',
+    );
+    const { stdout } = await execFileAsync(ffmpeg, args, {
+      encoding: 'buffer',
+      maxBuffer: Math.max(4 * 1024 * 1024, expectedBytes + 1024),
+      timeout: 8000,
+      windowsHide: true,
+      ...(signal ? { signal } : {}),
+    });
+    if (!stdout || stdout.length < expectedBytes) {
+      return {
+        timestamp: timestampSec,
+        cols,
+        cellRows,
+        graphicCols: null,
+        graphicRows: null,
+        cells: null,
+        graphicSequence: null,
+        error: '동영상 프레임을 추출할 수 없습니다.',
+      };
+    }
+    const rgb = new Uint8Array(stdout.buffer, stdout.byteOffset, expectedBytes);
+    const halfRgb = useSixel ? resizeRgb(rgb, targetW, targetH, cols, cellRows * 2) : rgb;
+    return {
+      timestamp: timestampSec,
+      cols,
+      cellRows,
+      graphicCols: useSixel ? geom.graphicCols : cols,
+      graphicRows: useSixel ? geom.graphicRows : cellRows,
+      cells: rgbToHalfBlockCells(halfRgb, cols, cellRows),
+      graphicSequence: useSixel ? encodeSixel(rgb, targetW, targetH) : null,
+      error: null,
+    };
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return {
+      timestamp: timestampSec,
+      cols,
+      cellRows,
+      graphicCols: null,
+      graphicRows: null,
+      cells: null,
+      graphicSequence: null,
+      error: `동영상 프레임 추출 실패: ${err.message}`,
+    };
+  }
+}
+
+export async function buildVideoPreviewSession(filePath, {
+  width = 80,
+  height = 24,
+  envInfo = null,
+  cellSize = null,
+  signal = null,
+} = {}) {
+  const meta = await probeVideoMetadata(filePath, { envInfo });
+  signal?.throwIfAborted();
+  const timestamps = buildVideoTimestamps(meta.duration);
+  const firstFrame = await decodeVideoFramePreview(filePath, timestamps[0], {
+    width, height, envInfo, cellSize, meta, signal,
+  });
+  const frameCache = new Map();
+  if (!firstFrame.error) frameCache.set(0, firstFrame);
+  return {
+    meta,
+    timestamps,
+    frameCache,
+    currentFrame: firstFrame,
+    error: firstFrame.error,
   };
 }
 

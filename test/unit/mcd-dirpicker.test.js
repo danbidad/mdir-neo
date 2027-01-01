@@ -30,6 +30,7 @@ import {
   findMcdPageTarget,
   renderMcdView,
   selectMcdFunctionKeys,
+  wrapLabelLines,
 } from '../../src/ui/views/McdSpatialView.js';
 import { ScreenBuffer } from '../../src/renderer/screen-buffer.js';
 import { resolveTheme } from '../../src/config/themes/index.js';
@@ -407,6 +408,32 @@ test('renderMcdView centers M/C/D header and formats footer shortcuts with Any+ 
   assert.equal(buf.getCell(expectedCol + 9, 0).fg, 'black'); // h
   assert.equal(buf.getCell(expectedCol + 15, 0).fg, 'red');  // D
   assert.equal(buf.getCell(expectedCol + 16, 0).fg, 'black'); // i
+  assert.ok(lines[0].endsWith('-숨김'));
+  const offStartCol = 80 - 5; // '-' (1) + 2 Hangul chars (4)
+  assert.equal(buf.getCell(offStartCol, 0).char, '-');
+  assert.equal(buf.getCell(offStartCol, 0).fg, theme.hidden);
+  assert.equal(buf.getCell(offStartCol, 0).bg, theme.mcdHeaderBg);
+  assert.equal(buf.getCell(offStartCol, 0).bold, false);
+
+  // showHidden badge renders in gray (+숨김 / -숨김) at the far-right corner of the title bar (row 0), not the status bar
+  const hiddenBuf = new ScreenBuffer(80, 16);
+  renderMcdView(hiddenBuf, {
+    stage: 'map',
+    rows,
+    cursor: 10,
+    scrollTop: 5,
+    maxDepth: 3,
+    rootPath: '/',
+    showHidden: true,
+  }, theme);
+  const hiddenLines = hiddenBuf.toPlainLines();
+  assert.ok(hiddenLines[0].endsWith('+숨김'));
+  assert.ok(!hiddenLines[14].includes('숨김'));
+  const badgeStartCol = 80 - 5; // '+' (1) + 2 Hangul chars (4)
+  assert.equal(hiddenBuf.getCell(badgeStartCol, 0).char, '+');
+  assert.equal(hiddenBuf.getCell(badgeStartCol, 0).fg, theme.hidden);
+  assert.equal(hiddenBuf.getCell(badgeStartCol, 0).bg, theme.mcdHeaderBg);
+  assert.equal(hiddenBuf.getCell(badgeStartCol, 0).bold, false);
 
   // No arrow glyphs on vertical tree lines
   assert.ok(!lines[1].includes('▲'));
@@ -559,4 +586,214 @@ test('removeDirectoryNode removes target folder in-place, updates parent hasSubd
 
   // Removing non-existent path returns removed: false
   assert.deepEqual(removeDirectoryNode(mapData, '/work/temp', { platform: 'linux' }), { removed: false, parentPath: null });
+});
+
+test('MCD Stage 1 (Spatial Map) and Stage 2 (Miller Columns) browse search results with [, {, ], }', async () => {
+  const { MdirApp } = await import('../../src/app.js');
+
+  // 1. MillerColumnsState jumpSearch starts from nearest next item after cursor, and prevMatch / nextMatch cycle
+  const entries = [
+    { name: 'alpha', path: '/alpha' },
+    { name: 'app', path: '/app' },
+    { name: 'archive', path: '/archive' },
+    { name: 'beta', path: '/beta' },
+  ];
+  const miller = new MillerColumnsState({ basePath: '/', listDirs: async () => entries });
+  await miller.init('/'); // cursor = 0 (alpha)
+  assert.equal(miller.jumpSearch('a'), 1); // nearest next after alpha -> app
+  assert.equal(miller.nextMatch(), 2);     // archive
+  assert.equal(miller.nextMatch(), 0);     // wrap -> alpha
+  assert.equal(miller.prevMatch(), 2);     // archive
+  assert.equal(miller.prevMatch(), 1);     // app
+  assert.equal(miller.prevMatch(), 0);     // alpha
+
+  // 2. App handleMcdKey in Stage 1 (Spatial Map) and Stage 2 (Miller Columns)
+  const app = new MdirApp({ startPath: '/', platform: 'linux' });
+  app.renderer = { height: 24, width: 80, asciiBorders: false };
+  app.screen = 'mcd';
+
+  const tree = {
+    name: '/', path: '/', depth: 0, hasSubdirs: true, children: [
+      { name: 'alpha', path: '/alpha', depth: 1, hasSubdirs: false, children: [] },
+      { name: 'app', path: '/app', depth: 1, hasSubdirs: false, children: [] },
+      { name: 'archive', path: '/archive', depth: 1, hasSubdirs: false, children: [] },
+      { name: 'beta', path: '/beta', depth: 1, hasSubdirs: false, children: [] },
+    ],
+  };
+  const rows = flattenSpatialMap(tree);
+  app.mcdState = {
+    stage: 'map',
+    scheme: 'local',
+    rootPath: '/',
+    maxDepth: 3,
+    rows,
+    allRows: rows,
+    cursor: 0,
+    scrollTop: 0,
+    searchBuffer: '',
+    searchOriginCursor: null,
+    showHidden: false,
+    miller: null,
+  };
+
+  // Start search with 'a' from root (0) -> cursor moves to nearest next match alpha (index 1)
+  await app.handleMcdKey({ key: 'a', text: 'a', ctrl: false, alt: false, shift: false, meta: false });
+  assert.equal(app.mcdState.searchBuffer, 'a');
+  assert.equal(app.mcdState.cursor, 1);
+
+  // ']' -> app (2), '}' (Shift+]) -> archive (3)
+  await app.handleMcdKey({ key: ']', text: ']', ctrl: false, alt: false, shift: false, meta: false });
+  assert.equal(app.mcdState.cursor, 2);
+  await app.handleMcdKey({ key: ']', text: '}', ctrl: false, alt: false, shift: true, meta: false });
+  assert.equal(app.mcdState.cursor, 3);
+
+  // '[' -> app (2), '{' (Shift+[) -> alpha (1)
+  await app.handleMcdKey({ key: '[', text: '[', ctrl: false, alt: false, shift: false, meta: false });
+  assert.equal(app.mcdState.cursor, 2);
+  await app.handleMcdKey({ key: '[', text: '{', ctrl: false, alt: false, shift: true, meta: false });
+  assert.equal(app.mcdState.cursor, 1);
+
+  // Starting a fresh search from mid-tree cursor (app = 2) finds nearest next match (archive = 3), not alpha (1)
+  app.mcdState.searchBuffer = '';
+  app.mcdState.searchOriginCursor = null;
+  app.mcdState.cursor = 2; // app
+  await app.handleMcdKey({ key: 'a', text: 'a', ctrl: false, alt: false, shift: false, meta: false });
+  assert.equal(app.mcdState.cursor, 3); // archive (nearest next after app)
+  // Refining 'a' -> 'ar' keeps archive (3); backspace back to 'a' still keeps archive (3)
+  await app.handleMcdKey({ key: 'r', text: 'r', ctrl: false, alt: false, shift: false, meta: false });
+  assert.equal(app.mcdState.cursor, 3);
+  await app.handleMcdKey({ key: 'backspace', text: '', ctrl: false, alt: false, shift: false, meta: false });
+  assert.equal(app.mcdState.cursor, 3);
+
+  // Stage 2 (Miller Columns): starting from cursor 0 (alpha), 'a' jumps to nearest next match (/app)
+  const miller2 = new MillerColumnsState({ basePath: '/', listDirs: async () => entries });
+  await miller2.init('/');
+  app.mcdState.stage = 'miller';
+  app.mcdState.miller = miller2;
+  app.mcdState.searchBuffer = '';
+
+  await app.handleMcdKey({ key: 'a', text: 'a', ctrl: false, alt: false, shift: false, meta: false });
+  assert.equal(app.mcdState.searchBuffer, 'a');
+  assert.equal(miller2.selectedPath, '/app');
+
+  await app.handleMcdKey({ key: ']', text: ']', ctrl: false, alt: false, shift: false, meta: false });
+  assert.equal(miller2.selectedPath, '/archive');
+  await app.handleMcdKey({ key: ']', text: '}', ctrl: false, alt: false, shift: true, meta: false });
+  assert.equal(miller2.selectedPath, '/alpha');
+  await app.handleMcdKey({ key: '[', text: '[', ctrl: false, alt: false, shift: false, meta: false });
+  assert.equal(miller2.selectedPath, '/archive');
+  await app.handleMcdKey({ key: '[', text: '{', ctrl: false, alt: false, shift: true, meta: false });
+  assert.equal(miller2.selectedPath, '/app');
+});
+
+test('showHidden defaults to false on win32 and true on linux, and MCD Any+Z syncs back to file list immediately', async () => {
+  const { normalizeConfig } = await import('../../src/config/schema.js');
+  const { MdirApp } = await import('../../src/app.js');
+
+  assert.equal(normalizeConfig({}, { platform: 'win32' }).showHidden, false);
+  assert.equal(normalizeConfig({}, { platform: 'linux' }).showHidden, true);
+  assert.equal(normalizeConfig({ showHidden: true }, { platform: 'win32' }).showHidden, true);
+  assert.equal(normalizeConfig({ showHidden: false }, { platform: 'linux' }).showHidden, false);
+
+  const app = new MdirApp({ startPath: '/', platform: 'linux' });
+  app.renderer = { height: 24, width: 80, asciiBorders: false };
+  let storedConfig = normalizeConfig({ showHidden: false }, { platform: 'linux' });
+  app.store = {
+    get config() { return storedConfig; },
+    setConfig(next) { storedConfig = normalizeConfig(next, { platform: 'linux' }); },
+  };
+  app.registry = { parent: () => null };
+  app.workspaces = {
+    current: {
+      location: { scheme: 'local', path: '/' },
+      entries: [
+        { kind: 'file', name: 'visible.txt', path: '/visible.txt', size: 1, mtimeMs: 0, isHidden: false },
+        { kind: 'file', name: '.secret', path: '/.secret', size: 1, mtimeMs: 0, isHidden: true },
+      ],
+      filter: { spec: '' },
+      sort: { mode: 'name', descending: false },
+      cursor: 0,
+      scrollOffset: 0,
+      selection: new Set(),
+    },
+  };
+  app.rebuildVisibleEntries();
+  assert.equal(app.visibleEntries.some(e => e.name === '.secret'), false);
+
+  const tree = {
+    name: '/', path: '/', depth: 0, hasSubdirs: true, children: [
+      { name: 'work', path: '/work', depth: 1, hasSubdirs: false, children: [] },
+    ],
+  };
+  const rows = flattenSpatialMap(tree);
+  app.screen = 'mcd';
+  app.mcdState = {
+    stage: 'map',
+    scheme: 'local',
+    rootPath: '/',
+    maxDepth: 3,
+    rows,
+    allRows: rows,
+    cursor: 0,
+    scrollTop: 0,
+    searchBuffer: '',
+    searchOriginCursor: null,
+    showHidden: false,
+    miller: null,
+  };
+
+  // Toggle hidden in MCD with Shift+Z, then cancel out with Esc -> file list immediately shows .secret
+  await app.handleMcdKey({ key: 'z', text: 'Z', ctrl: false, alt: false, shift: true, meta: false });
+  assert.equal(app.mcdState.showHidden, true);
+  assert.equal(app.config.showHidden, true);
+  await app.handleMcdKey({ key: 'escape', text: '', ctrl: false, alt: false, shift: false, meta: false });
+  assert.equal(app.screen, 'files');
+  assert.equal(app.visibleEntries.some(e => e.name === '.secret'), true);
+});
+
+test('renderMcdView indents continuation lines of multi-line directory names by 1 cell', () => {
+  const longName = 'very_long_directory_name_for_wrapping_test';
+  const tree = {
+    name: '/', path: '/', depth: 0, hasSubdirs: true, children: [
+      {
+        name: longName,
+        path: `/${longName}`,
+        depth: 1,
+        hasSubdirs: true,
+        children: [
+          { name: 'child1', path: `/${longName}/child1`, depth: 2, hasSubdirs: false, children: [] },
+          { name: 'child2', path: `/${longName}/child2`, depth: 2, hasSubdirs: false, children: [] },
+          { name: 'child3', path: `/${longName}/child3`, depth: 2, hasSubdirs: false, children: [] },
+        ],
+      },
+    ],
+  };
+  const rows = flattenSpatialMap(tree);
+  const theme = resolveTheme('mdir');
+  const buf = new ScreenBuffer(80, 16);
+  const layout = buildNcdLayout(rows, 80, 3);
+  const colX = layout.colX[1];
+  const colW = layout.colW[1];
+
+  // Test both non-cursor (cursor=0) and cursor (cursor=1) rendering
+  for (const cursor of [0, 1]) {
+    renderMcdView(buf, {
+      stage: 'map',
+      rows,
+      cursor,
+      scrollTop: 0,
+      maxDepth: 3,
+      rootPath: '/',
+    }, theme);
+
+    const expectedLines = wrapLabelLines(longName, colW, 3, 1);
+    assert.ok(expectedLines.length >= 2, 'directory name should wrap into 2+ lines');
+    // Row 1 (bodyTop = 1): first line starts directly at colX
+    assert.equal(buf.getCell(colX, 1).char, expectedLines[0][0]);
+    // Row 2+: shifted 1 cell right (colX is blank space, text starts at colX + 1)
+    for (let li = 1; li < expectedLines.length; li++) {
+      assert.equal(buf.getCell(colX, 1 + li).char, ' ');
+      assert.equal(buf.getCell(colX + 1, 1 + li).char, expectedLines[li][0]);
+    }
+  }
 });

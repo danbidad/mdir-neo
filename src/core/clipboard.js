@@ -13,24 +13,29 @@ export function setInternalClipboard(text) {
 /**
  * Best-effort OS clipboard write with internal fallback.
  */
-export function writeClipboard(text, { platform = process.platform } = {}) {
+export function writeClipboard(text, { platform = process.platform, execFileSyncImpl = execFileSync } = {}) {
   const value = String(text ?? '');
   internalClipboard = value;
   try {
     if (platform === 'win32') {
-      execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Set-Clipboard -Value ([Console]::In.ReadToEnd())'], {
+      execFileSyncImpl('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '[Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false); Set-Clipboard -Value ([Console]::In.ReadToEnd())',
+      ], {
         input: value,
         windowsHide: true,
-        timeout: 800,
+        timeout: 2000,
         stdio: ['pipe', 'ignore', 'ignore'],
       });
     } else if (platform === 'darwin') {
-      execFileSync('pbcopy', [], { input: value, timeout: 800, stdio: ['pipe', 'ignore', 'ignore'] });
+      execFileSyncImpl('pbcopy', [], { input: value, timeout: 800, stdio: ['pipe', 'ignore', 'ignore'] });
     } else {
       try {
-        execFileSync('wl-copy', [], { input: value, timeout: 800, stdio: ['pipe', 'ignore', 'ignore'] });
+        execFileSyncImpl('wl-copy', [], { input: value, timeout: 800, stdio: ['pipe', 'ignore', 'ignore'] });
       } catch {
-        execFileSync('xclip', ['-selection', 'clipboard'], { input: value, timeout: 800, stdio: ['pipe', 'ignore', 'ignore'] });
+        execFileSyncImpl('xclip', ['-selection', 'clipboard'], { input: value, timeout: 800, stdio: ['pipe', 'ignore', 'ignore'] });
       }
     }
     return true;
@@ -42,23 +47,28 @@ export function writeClipboard(text, { platform = process.platform } = {}) {
 /**
  * Best-effort OS clipboard read with internal fallback.
  */
-export function readClipboard({ platform = process.platform } = {}) {
+export function readClipboard({ platform = process.platform, execFileSyncImpl = execFileSync } = {}) {
   try {
     let out = '';
     if (platform === 'win32') {
-      out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Get-Clipboard -Raw'], {
+      out = execFileSyncImpl('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); $c = Get-Clipboard -Raw; if ($null -ne $c) { [Console]::Out.Write($c) }',
+      ], {
         encoding: 'utf8',
         windowsHide: true,
-        timeout: 800,
+        timeout: 2000,
         stdio: ['ignore', 'pipe', 'ignore'],
       });
     } else if (platform === 'darwin') {
-      out = execFileSync('pbpaste', [], { encoding: 'utf8', timeout: 800, stdio: ['ignore', 'pipe', 'ignore'] });
+      out = execFileSyncImpl('pbpaste', [], { encoding: 'utf8', timeout: 800, stdio: ['ignore', 'pipe', 'ignore'] });
     } else {
       try {
-        out = execFileSync('wl-paste', ['-n'], { encoding: 'utf8', timeout: 800, stdio: ['ignore', 'pipe', 'ignore'] });
+        out = execFileSyncImpl('wl-paste', ['-n'], { encoding: 'utf8', timeout: 800, stdio: ['ignore', 'pipe', 'ignore'] });
       } catch {
-        out = execFileSync('xclip', ['-selection', 'clipboard', '-o'], { encoding: 'utf8', timeout: 800, stdio: ['ignore', 'pipe', 'ignore'] });
+        out = execFileSyncImpl('xclip', ['-selection', 'clipboard', '-o'], { encoding: 'utf8', timeout: 800, stdio: ['ignore', 'pipe', 'ignore'] });
       }
     }
     if (typeof out === 'string' && out.length > 0) {

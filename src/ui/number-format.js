@@ -20,7 +20,26 @@ export function numberGroups(value) {
 
 export function formatInteger(value) {
   if (value == null || !Number.isFinite(Number(value))) return '—';
-  return numberGroups(Math.trunc(Number(value))).map(g => g.text).join(',');
+  const n = Math.trunc(Number(value));
+  const sign = n < 0 ? '-' : '';
+  const grouped = numberGroups(Math.abs(n)).map(g => g.text).join(',');
+  return `${sign}${grouped}`;
+}
+
+/**
+ * Compact integer grouping for the bottom status bar: omits the lowest (thousands) comma
+ * so up to 6 digits stay ungrouped (e.g. 123123, 123,123123, 12,123,123123).
+ */
+export function formatCompactInteger(value) {
+  if (value == null || !Number.isFinite(Number(value))) return '—';
+  const n = Math.trunc(Number(value));
+  const sign = n < 0 ? '-' : '';
+  const digits = String(Math.abs(n));
+  if (digits.length <= 6) return `${sign}${digits}`;
+  const tail = digits.slice(-6);
+  const upper = digits.slice(0, -6);
+  const upperGrouped = numberGroups(upper).map(g => g.text).join(',');
+  return `${sign}${upperGrouped},${tail}`;
 }
 
 export function formatByteSize(bytes) {

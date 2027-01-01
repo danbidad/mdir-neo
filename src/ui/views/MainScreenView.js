@@ -3,7 +3,7 @@ import stringWidth from 'string-width';
 import { formatDriveFooterDetail, formatDriveListLabel, resolveDriveListTier } from '../../core/drives.js';
 import { getBoxChars } from '../../renderer/ansi.js';
 import { fileGrid, fitMiddle, fitText, pageStart } from '../layout.js';
-import { formatByteSize, formatInteger } from '../number-format.js';
+import { formatByteSize, formatCompactInteger } from '../number-format.js';
 
 const EXEC_COM_EXTS = new Set(['.com', '.sh', '.bash', '.zsh', '.ps1']);
 const EXEC_BAT_EXTS = new Set(['.bat', '.cmd', '.btm']);
@@ -16,11 +16,57 @@ const SOURCE_EXTS = new Set([
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.svg', '.mp4', '.mkv', '.avi', '.mov']);
 const AUDIO_EXTS = new Set(['.mp3', '.wav', '.flac', '.ogg', '.m4a', '.mid', '.midi']);
 
-const FKEY_LABELS = [
-  ['1', '도움'], ['2', '이름'], ['3', '보기'], ['4', '편집'],
-  ['5', '복사'], ['6', '이동'], ['7', '폴더'], ['8', '삭제'],
-  ['9', '메뉴'], ['10', 'MCD'], ['11', '북마크'], ['12', '종료'],
-];
+const FKEY_LABELS = Object.freeze([
+  ['1', 'help?', '?'], ['2', 'Rename', 'R'], ['3', 'Preview', 'P'], ['4', 'Edit', 'E'],
+  ['5', 'copY', 'Y'], ['6', 'Move', 'M'], ['7', 'mKdir', 'K'], ['8', 'DEL', 'DEL'],
+  ['9', 'menU', 'U'], ['10', 'Tree', 'T'], ['11', 'Bookmk', 'B', 'Bookmark'], ['12', 'Quit', 'Q'],
+]);
+
+const CMD_FKEY_LABELS = Object.freeze([
+  ['1', 'help', ''], ['2', '', ''], ['3', 'History', 'H'], ['4', 'Job', 'J'],
+  ['5', 'select', ''], ['6', '', ''], ['7', '', ''], ['8', '', ''],
+  ['9', '', ''], ['10', 'Tree', 'T'], ['11', 'Bookmk', 'B', 'Bookmark'], ['12', 'Quit', 'Q'],
+]);
+
+const FILE_FKEY_DROP_ORDER = Object.freeze(['12', '11', '10', '9', '8', '7', '6', '5', '4', '3', '2']);
+const CMD_FKEY_DROP_ORDER = Object.freeze(['9', '8', '7', '6', '2', '12', '11', '10', '1', '5', '4', '3']);
+
+function fkeyBarRequiredWidth(items) {
+  if (!items.length) return 0;
+  let total = items.length - 1;
+  for (let i = 0; i < items.length; i++) {
+    const [num, label] = items[i];
+    const numText = i === 0 ? `F${num}` : num;
+    total += stringWidth(numText) + stringWidth(label);
+  }
+  return total;
+}
+
+export function selectMainFunctionKeys(width, { cmdFocused = false } = {}) {
+  const labels = cmdFocused ? CMD_FKEY_LABELS : FKEY_LABELS;
+  const dropOrder = cmdFocused ? CMD_FKEY_DROP_ORDER : FILE_FKEY_DROP_ORDER;
+  const hidden = new Set();
+  let visible = [...labels];
+  for (const dropNum of dropOrder) {
+    if (visible.length <= 1 || fkeyBarRequiredWidth(visible) <= width) break;
+    hidden.add(dropNum);
+    visible = labels.filter(([num]) => !hidden.has(num));
+  }
+  let slack = width - fkeyBarRequiredWidth(visible);
+  if (slack > 0) {
+    visible = visible.map(item => {
+      const [num, label, hotkey, fullLabel] = item;
+      if (!fullLabel) return item;
+      const extra = stringWidth(fullLabel) - stringWidth(label);
+      if (extra > 0 && slack >= extra) {
+        slack -= extra;
+        return [num, fullLabel, hotkey];
+      }
+      return item;
+    });
+  }
+  return visible;
+}
 
 /**
  * Authentic MDIR III (BLACK.COL / BLUE.COL) per-extension 16-color classification.
@@ -96,9 +142,9 @@ function formatAttr(entry) {
  * Authentic MDIR III 5-band layout:
  *   Row 0:     Top Function Key Bar (when not compact & height >= 16)
  *   Row 1:     Path / Volume Header Bar (bright gray on mdir)
- *   Row 2:     Top Horizontal Divider (cyan ─┬─, hidden in compact)
+ *   Row 2:     Top Horizontal Divider (cyan ═╤═, hidden in compact)
  *   Body:      Multi-column File Grid with vertical │ dividers
- *   Bottom H:  Bottom Horizontal Divider (cyan ─┴─, hidden in compact)
+ *   Bottom H:  Bottom Horizontal Divider (cyan ═╧═, hidden in compact)
  *   Cmd Bar:   Optional 1..5 line command bar
  *   Status 1:  Bright gray Folder Summary Bar (hidden in compact)
  *   Status 2:  Cyan Cursor Item Full Info & Quick Key Bar (always shown)
@@ -134,13 +180,31 @@ export function computeMainLayout(width, height, { cmdBarHeight = 0 } = {}) {
  * Render authentic MDIR III main file browser into `buffer`.
  * Returns terminal cursor position if command-line bar is focused, else null.
  */
+export function formatCmdPrompt(location, platform = process.platform) {
+  const scheme = location?.scheme ?? 'local';
+  if (scheme === 'sftp') {
+    const raw = String(location?.rootId || '').trim();
+    const withoutUser = raw.includes('@') ? raw.slice(raw.lastIndexOf('@') + 1) : raw;
+    const host = withoutUser.replace(/:\d+$/, '');
+    return host ? `ssh:${host}$ ` : 'ssh$ ';
+  }
+  if (platform === 'win32') {
+    const raw = String(location?.rootId || location?.path || '');
+    const m = /^([A-Za-z]):/.exec(raw);
+    if (m) return `${m[1].toUpperCase()}:> `;
+    return '> ';
+  }
+  if (platform === 'darwin') return '% ';
+  return '$ ';
+}
+
 export function renderMainScreen(buffer, model, theme, { ascii = false, noColor = false } = {}) {
   const { width, height } = buffer;
   const box = getBoxChars('single', ascii);
   const scheme = model.location?.scheme ?? 'local';
   const cmdFocused = Boolean(model.cmdline?.focused);
-  const showCmd = Boolean(model.cmdline?.focused || model.cmdline?.hasContent);
-  const prompt = scheme === 'sftp' ? 'sftp$ ' : '$ ';
+  const showCmd = Boolean(model.cmdline?.visible ?? (model.cmdline?.focused || model.cmdline?.hasContent));
+  const prompt = formatCmdPrompt(model.location, model.platform);
   const cmdBarHeight = showCmd ? model.cmdline.visibleHeight(Math.min(3, Math.max(1, height - 8)), { width, prompt }) : 0;
   const layout = computeMainLayout(width, height, { cmdBarHeight });
 
@@ -154,20 +218,50 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
   // === BAND 1: TOP FUNCTION KEY BAR (Row 0, classic MDIR III cyan bar) ===
   if (layout.fkeyRows > 0) {
     const fbarBg = theme.functionKeyLabelBg;
-    buffer.fillRect(0, 0, width, 1, { fg: theme.functionKeyLabelFg, bg: fbarBg });
-    const count = width >= 96 ? 12 : width >= 68 ? 10 : 8;
-    const slotW = Math.floor(width / count);
-    for (let i = 0; i < count; i++) {
-      const [num, label] = FKEY_LABELS[i];
-      const x = i * slotW;
+    const labelStyle = { fg: theme.functionKeyLabelFg, bg: fbarBg };
+    const hotkeyStyle = { fg: theme.functionKeyHotkeyFg ?? 'red', bg: fbarBg, bold: true };
+    buffer.fillRect(0, 0, width, 1, labelStyle);
+    const fkeyLabels = selectMainFunctionKeys(width, { cmdFocused });
+    const count = fkeyLabels.length;
+    const required = fkeyBarRequiredWidth(fkeyLabels);
+    const slack = Math.max(0, width - required);
+    const padEach = count > 0 ? Math.floor(slack / count) : 0;
+    const padExtra = count > 0 ? slack % count : 0;
+    let x = 0;
+    for (let i = 0; i < count && x < width; i++) {
+      const [num, label, hotkeyText = ''] = fkeyLabels[i];
       const numText = i === 0 ? `F${num}` : num;
+      const baseW = stringWidth(numText) + stringWidth(label);
+      const slotW = Math.min(width - x, baseW + padEach + (i < padExtra ? 1 : 0));
       const nw = buffer.drawText(x, 0, numText, { fg: theme.functionKeyNumFg, bg: theme.functionKeyNumBg }, slotW);
-      const labelBudget = Math.max(0, slotW - nw - 1);
-      buffer.drawText(x + nw, 0, fitText(label, labelBudget).text, {
-        fg: theme.functionKeyLabelFg, bg: fbarBg,
-      }, labelBudget);
-      if (i < count - 1 && x + slotW - 1 < width) {
-        buffer.setCell(x + slotW - 1, 0, box.v, 1, { fg: theme.functionKeyDividerFg ?? theme.headerFg, bg: fbarBg });
+      const labelBudget = Math.max(0, slotW - nw);
+      const fitted = fitText(label, labelBudget).text;
+      const hkIdx = hotkeyText ? fitted.indexOf(hotkeyText) : -1;
+      if (hkIdx >= 0) {
+        let cx = x + nw;
+        let rem = labelBudget;
+        const before = fitted.slice(0, hkIdx);
+        if (before && rem > 0) {
+          const used = buffer.drawText(cx, 0, before, labelStyle, rem);
+          cx += used;
+          rem -= used;
+        }
+        if (rem > 0) {
+          const used = buffer.drawText(cx, 0, fitted.slice(hkIdx, hkIdx + hotkeyText.length), hotkeyStyle, rem);
+          cx += used;
+          rem -= used;
+        }
+        const after = fitted.slice(hkIdx + hotkeyText.length);
+        if (after && rem > 0) {
+          buffer.drawText(cx, 0, after, labelStyle, rem);
+        }
+      } else {
+        buffer.drawText(x + nw, 0, fitted, labelStyle, labelBudget);
+      }
+      x += slotW;
+      if (i < count - 1 && x < width) {
+        buffer.setCell(x, 0, box.v, 1, { fg: theme.functionKeyDividerFg ?? theme.headerFg, bg: fbarBg });
+        x += 1;
       }
     }
   }
@@ -219,7 +313,7 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
   const cursor = Math.max(0, Math.min(model.cursor ?? 0, Math.max(0, entries.length - 1)));
   const start = pageStart(cursor, grid.capacity);
 
-  // Precompute divider x-positions for connecting ┬ / │ / ┴
+  // Precompute divider x-positions for connecting ╤ / │ / ╧
   const dividerXs = [];
   let accX = 0;
   for (let c = 0; c < grid.columns - 1; c++) {
@@ -227,13 +321,16 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
     dividerXs.push(accX);
     accX += 1;
   }
+  const hDividerChar = ascii ? '=' : '═';
+  const topJunctionChar = ascii ? '+' : '╤';
+  const bottomJunctionChar = ascii ? '+' : '╧';
 
-  // === BAND 3: TOP HORIZONTAL DIVIDER (────┬────) ===
+  // === BAND 3: TOP HORIZONTAL DIVIDER (════╤════) ===
   if (layout.topDividerRows > 0) {
     const divY = layout.gridTop - 1;
     const divStyle = { fg: borderFg, bg: theme.background };
-    buffer.drawHLine(0, divY, width, divStyle, box.h);
-    for (const dx of dividerXs) buffer.setCell(dx, divY, box.tt, 1, divStyle);
+    buffer.drawHLine(0, divY, width, divStyle, hDividerChar);
+    for (const dx of dividerXs) buffer.setCell(dx, divY, topJunctionChar, 1, divStyle);
   }
 
   // === BAND 4: MULTI-COLUMN FILE GRID ===
@@ -324,10 +421,12 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
           buffer.drawText(colX, y, `${mark}${text}`, cellStyle, colW);
         } else {
           const sizeCol = entry.kind === 'parent'
-            ? ' [ Up-Dir ]'
+            ? '[ Up-Dir ]'.padStart(13)
             : entry.kind === 'directory'
-            ? ' [ SubDir ]'
-            : formatInteger(entry.size).padStart(11);
+            ? '[ SubDir ]'.padStart(13)
+            : entry.kind === 'symlink'
+            ? (entry.error ? '[SymLink!]' : entry.linkTargetKind === 'directory' ? '[Dir-Link]' : '[ SymLink ]').padStart(13)
+            : formatCompactInteger(entry.size).padStart(13);
           const dateCol = formatMdirDate(entry.mtimeMs);
           const timeCol = formatMdirTime(entry.mtimeMs);
           const attrCol = formatAttr(entry);
@@ -364,12 +463,12 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
     }
   }
 
-  // === BAND 5: BOTTOM HORIZONTAL DIVIDER (────┴────) ===
+  // === BAND 5: BOTTOM HORIZONTAL DIVIDER (════╧════) ===
   let nextY = layout.gridTop + layout.gridHeight;
   if (layout.bottomDividerRows > 0) {
     const divStyle = { fg: borderFg, bg: theme.background };
-    buffer.drawHLine(0, nextY, width, divStyle, box.h);
-    for (const dx of dividerXs) buffer.setCell(dx, nextY, box.bt, 1, divStyle);
+    buffer.drawHLine(0, nextY, width, divStyle, hDividerChar);
+    for (const dx of dividerXs) buffer.setCell(dx, nextY, bottomJunctionChar, 1, divStyle);
     nextY += 1;
   }
 
@@ -390,8 +489,8 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
     if (model.statusMessage) {
       buffer.drawText(1, stY, fitText(model.statusMessage, width - 2).text, stHi, width - 2);
     } else {
-      const files = entries.filter(e => e.kind === 'file' || e.kind === 'symlink');
-      const dirs = entries.filter(e => e.kind === 'directory');
+      const files = entries.filter(e => e.kind === 'file' || (e.kind === 'symlink' && e.linkTargetKind !== 'directory'));
+      const dirs = entries.filter(e => e.kind === 'directory' || (e.kind === 'symlink' && e.linkTargetKind === 'directory'));
       const totalBytes = files.reduce((sum, f) => sum + Math.max(0, f.size || 0), 0);
       const selCount = model.selection?.size ?? 0;
       const selBytes = selCount > 0
@@ -402,14 +501,14 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
       if (selCount > 0) {
         sx += buffer.drawText(sx, stY, `${selCount}`, stHi, width - sx);
         sx += buffer.drawText(sx, stY, ' Selected (', stStyle, width - sx);
-        sx += buffer.drawText(sx, stY, formatInteger(selBytes), stHi, width - sx);
+        sx += buffer.drawText(sx, stY, formatCompactInteger(selBytes), stHi, width - sx);
         sx += buffer.drawText(sx, stY, ' byte)  ', stStyle, width - sx);
       }
       sx += buffer.drawText(sx, stY, `${files.length}`, stHi, width - sx);
       sx += buffer.drawText(sx, stY, ' File, ', stStyle, width - sx);
       sx += buffer.drawText(sx, stY, `${dirs.length}`, stHi, width - sx);
       sx += buffer.drawText(sx, stY, ' Dir, ', stStyle, width - sx);
-      sx += buffer.drawText(sx, stY, formatInteger(totalBytes), stHi, width - sx);
+      sx += buffer.drawText(sx, stY, formatCompactInteger(totalBytes), stHi, width - sx);
       sx += buffer.drawText(sx, stY, ' byte.', stStyle, width - sx);
 
       if (model.diskSpace && width > sx + 22) {
@@ -436,40 +535,81 @@ export function renderMainScreen(buffer, model, theme, { ascii = false, noColor 
     }
   }
 
-  // === BAND 7: BOTTOM CURSOR ITEM FULL INFO & QUICK KEYS BAR (cyan in mdir: whiteBright info, yellowBright quick keys) ===
+  // === BAND 7: BOTTOM CURSOR ITEM FULL INFO & QUICK KEYS BAR (cyan in mdir: whiteBright info, black dividers, tight quick keys) ===
   const infoY = height - 1;
   const infoStyle = { fg: theme.footerFg, bg: theme.footerBg };
-  const infoHi = { fg: theme.footerHighlight, bg: theme.footerBg };
+  const infoDivStyle = { fg: 'black', bg: theme.footerBg };
+  // bold: true on shortcut keys also breaks font ligatures (e.g. `:=` in Cascadia Code) so `=` keeps its black fg
+  const quickKeyStyle = { fg: theme.footerHighlight, bg: theme.footerBg, bold: true };
+  const quickLabelStyle = { fg: theme.functionKeyLabelFg ?? 'black', bg: theme.footerBg };
+  const quickHotkeyStyle = { fg: theme.functionKeyHotkeyFg ?? 'red', bg: theme.footerBg, bold: true };
   buffer.fillRect(0, infoY, width, 1, infoStyle);
 
   const cur = entries[cursor];
-  const quickRight = (!layout.compact && width >= 78) ? ' │ F10=MCD │ F11=북마크 │ Any+O=셋업 ' : '';
-  const quickRightW = quickRight ? stringWidth(quickRight) : 0;
+  const quickSegments = [];
+  if (!layout.compact && width >= 79) {
+    quickSegments.push(
+      [box.v, infoDivStyle],
+      ['Tab', quickKeyStyle],
+      ['=명령줄', quickLabelStyle],
+    );
+    if (width >= 90) {
+      quickSegments.push(
+        [box.v, infoDivStyle],
+        ['Any+J', quickKeyStyle],
+        ['=', quickLabelStyle],
+        ['J', quickHotkeyStyle],
+        ['ob', quickLabelStyle],
+      );
+    }
+    if (width >= 103) {
+      quickSegments.push(
+        [box.v, infoDivStyle],
+        ['Any+O', quickKeyStyle],
+        ['=', quickLabelStyle],
+        ['O', quickHotkeyStyle],
+        ['ption', quickLabelStyle],
+      );
+    }
+  }
+  const quickRightW = quickSegments.reduce((sum, [text]) => sum + stringWidth(text), 0);
   const infoBudget = Math.max(8, width - quickRightW);
 
   if (cur) {
     if (cur.kind === 'drive') {
-      buffer.drawText(1, infoY, formatDriveFooterDetail(cur, Math.max(1, infoBudget - 1)), infoStyle, infoBudget - 1);
+      buffer.drawText(0, infoY, formatDriveFooterDetail(cur, Math.max(1, infoBudget)), infoStyle, infoBudget);
     } else {
-      const sizeStr = cur.kind === 'parent' ? '<UP-DIR>' : cur.kind === 'directory' ? '<SUBDIR>' : formatInteger(cur.size);
+      const rawSizeStr = cur.kind === 'parent'
+        ? '<UP-DIR>'
+        : cur.kind === 'directory'
+        ? '<SUBDIR>'
+        : cur.kind === 'symlink'
+        ? (cur.error ? '<SYMLINK!>' : cur.linkTargetKind === 'directory' ? '<DIR-LINK>' : '<SYMLINK>')
+        : formatCompactInteger(cur.size);
+      const sizeStr = rawSizeStr.padStart(13);
       const dateStr = formatMdirDate(cur.mtimeMs);
       const timeStr = formatMdirTime(cur.mtimeMs);
       const attrStr = formatAttr(cur);
-      const linkStr = cur.linkTarget ? ` → ${cur.linkTarget}` : '';
-      let ix = 1;
+      const linkArrow = ascii ? '>' : '→';
+      const nameOrLink = (cur.kind === 'symlink' && cur.linkTarget) ? `${linkArrow} ${cur.linkTarget}` : cur.name;
+      let ix = 0;
       ix += buffer.drawText(ix, infoY, sizeStr, infoStyle, infoBudget - ix);
-      ix += buffer.drawText(ix, infoY, ` │ ${dateStr} ${timeStr} │ ${attrStr} │ `, infoStyle, infoBudget - ix);
-      buffer.drawText(ix, infoY, fitText(cur.name + linkStr, Math.max(1, infoBudget - ix)).text, infoStyle, Math.max(1, infoBudget - ix));
+      if (ix < infoBudget) ix += buffer.drawText(ix, infoY, box.v, infoDivStyle, infoBudget - ix);
+      if (ix < infoBudget) ix += buffer.drawText(ix, infoY, `${dateStr} ${timeStr}`, infoStyle, infoBudget - ix);
+      if (ix < infoBudget) ix += buffer.drawText(ix, infoY, box.v, infoDivStyle, infoBudget - ix);
+      if (ix < infoBudget) ix += buffer.drawText(ix, infoY, attrStr, infoStyle, infoBudget - ix);
+      if (ix < infoBudget) ix += buffer.drawText(ix, infoY, box.v, infoDivStyle, infoBudget - ix);
+      if (ix < infoBudget) {
+        buffer.drawText(ix, infoY, fitText(nameOrLink, Math.max(1, infoBudget - ix)).text, infoStyle, Math.max(1, infoBudget - ix));
+      }
     }
   }
 
-  if (quickRight) {
+  if (quickSegments.length > 0) {
     let qx = width - quickRightW;
-    const parts = quickRight.split(/(F10=MCD|F11=북마크|Any\+O=셋업)/);
-    for (const part of parts) {
-      if (!part) continue;
-      const isKey = part === 'F10=MCD' || part === 'F11=북마크' || part === 'Any+O=셋업';
-      qx += buffer.drawText(qx, infoY, part, isKey ? infoHi : infoStyle, width - qx);
+    for (const [text, style] of quickSegments) {
+      if (qx >= width) break;
+      qx += buffer.drawText(qx, infoY, text, style, width - qx);
     }
   }
 

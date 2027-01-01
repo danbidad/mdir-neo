@@ -2,6 +2,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { DEFAULT_THEME, isAnsi16Color, normalizeThemeName } from './themes/index.js';
 import { normalizeColorMode } from '../renderer/ansi.js';
+import { normalizeJobFolder } from '../core/templates.js';
 
 export const DEFAULT_MCD_EXCLUDE = Object.freeze([
   'node_modules', '.git', 'dist', 'build', 'target', '__pycache__', '.venv',
@@ -9,61 +10,58 @@ export const DEFAULT_MCD_EXCLUDE = Object.freeze([
   'WinSxS', 'Installer', 'assembly', 'Package Cache',
 ]);
 
+export const DEFAULT_JOB_FOLDERS = Object.freeze(['Git', '파일']);
+
 export const DEFAULT_JOBS = Object.freeze([
   Object.freeze({
     id: 'job-grep',
     name: '파일 내 문자열 검색 (grep)',
-    target: 'single-file',
+    folder: '파일',
     template: 'grep -n "{{cursor}}" {{file}}',
-    mode: 'edit',
   }),
   Object.freeze({
     id: 'job-sed',
     name: '치환 미리보기 (sed)',
-    target: 'single-file',
+    folder: '파일',
     template: 'sed -n "{{cursor}}" {{file}}',
-    mode: 'edit',
   }),
   Object.freeze({
     id: 'job-wc',
     name: '줄·단어·바이트 수 세기 (wc)',
-    target: 'multi-file',
+    folder: '파일',
     template: 'wc -l {{files}}',
-    mode: 'confirm',
   }),
   Object.freeze({
     id: 'job-du',
     name: '폴더 용량 확인 (du)',
-    target: 'directory',
+    folder: '파일',
     template: 'du -sh {{dir}}',
-    mode: 'confirm',
   }),
-]);
-
-export const DEFAULT_MY_MENU = Object.freeze([
   Object.freeze({
     id: 'my-find-name',
     name: '하위 파일명 검색 (find)',
+    folder: '파일',
     template: 'find . -name "*{{cursor}}*"',
-    mode: 'edit',
   }),
   Object.freeze({
     id: 'my-git-status',
     name: 'Git 상태 확인 (git status)',
+    folder: 'Git',
     template: 'git status -sb',
-    mode: 'confirm',
   }),
   Object.freeze({
     id: 'my-git-log',
     name: '최근 Git 로그 (git log)',
+    folder: 'Git',
     template: 'git log --oneline -n 20',
-    mode: 'confirm',
   }),
 ]);
 
 const DEFAULT_INTERACTIVE = Object.freeze([
   'vim', 'nvim', 'vi', 'nano', 'less', 'more', 'man', 'top', 'htop', 'ssh', 'fzf',
 ]);
+
+export const defaultShowHidden = (platform = process.platform) => platform !== 'win32';
 
 export const DEFAULT_CONFIG = Object.freeze({
   theme: DEFAULT_THEME,
@@ -73,7 +71,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   openCloseAnimation: true,
   asciiBorders: false,
   columns: 0,
-  showHidden: false,
+  showHidden: defaultShowHidden(),
   mcdDepth: 3,
   mcdExclude: DEFAULT_MCD_EXCLUDE,
   mcdCollapsedPaths: Object.freeze([]),
@@ -86,7 +84,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   bookmarks: Object.freeze([]),
   qcd: Object.freeze(Array(10).fill(null)),
   jobs: DEFAULT_JOBS,
-  myMenu: DEFAULT_MY_MENU,
+  jobFolders: DEFAULT_JOB_FOLDERS,
   sftpProfiles: Object.freeze([]),
 });
 
@@ -155,27 +153,27 @@ const normalizeAssociations = raw => {
 const normalizeJob = (item, index) => {
   if (!isObject(item) || typeof item.name !== 'string' || !item.name.trim() ||
       typeof item.template !== 'string' || !item.template.trim()) return null;
-  const target = ['single-file', 'multi-file', 'directory', 'any'].includes(item.target) ? item.target : 'any';
-  const mode = item.mode === 'confirm' ? 'confirm' : 'edit';
   return {
     id: typeof item.id === 'string' && item.id ? item.id : `job-${index}`,
     name: item.name.trim(),
-    target,
+    folder: normalizeJobFolder(item.folder || ''),
     template: item.template,
-    mode,
   };
 };
 
-const normalizeMyMenu = (item, index) => {
-  if (!isObject(item) || typeof item.name !== 'string' || !item.name.trim() ||
-      typeof item.template !== 'string' || !item.template.trim()) return null;
-  const mode = item.mode === 'confirm' ? 'confirm' : 'edit';
-  return {
-    id: typeof item.id === 'string' && item.id ? item.id : `my-${index}`,
-    name: item.name.trim(),
-    template: item.template,
-    mode,
-  };
+const normalizeJobFolders = (rawFolders, jobs) => {
+  const set = new Set();
+  if (Array.isArray(rawFolders)) {
+    for (const f of rawFolders) {
+      const norm = normalizeJobFolder(f);
+      if (norm) set.add(norm);
+    }
+  }
+  for (const job of jobs) {
+    const norm = normalizeJobFolder(job.folder || '');
+    if (norm) set.add(norm);
+  }
+  return [...set].sort((a, b) => a.localeCompare(b));
 };
 
 export function normalizeSftpProfile(value) {
@@ -196,7 +194,7 @@ export function normalizeSftpProfile(value) {
   };
 }
 
-export function normalizeConfig(value) {
+export function normalizeConfig(value, { platform = process.platform } = {}) {
   const v = isObject(value) ? value : {};
   const theme = normalizeThemeName(v.theme);
   const themeOverrides = isObject(v.themeOverrides)
@@ -220,7 +218,7 @@ export function normalizeConfig(value) {
     openCloseAnimation: typeof v.openCloseAnimation === 'boolean' ? v.openCloseAnimation : true,
     asciiBorders: typeof v.asciiBorders === 'boolean' ? v.asciiBorders : false,
     columns: Number.isInteger(v.columns) && v.columns >= 0 && v.columns <= 6 ? v.columns : 0,
-    showHidden: typeof v.showHidden === 'boolean' ? v.showHidden : false,
+    showHidden: typeof v.showHidden === 'boolean' ? v.showHidden : defaultShowHidden(platform),
     mcdDepth,
     mcdExclude,
     mcdCollapsedPaths,
@@ -234,8 +232,22 @@ export function normalizeConfig(value) {
       : [...DEFAULT_INTERACTIVE],
     bookmarks: Array.isArray(v.bookmarks) ? v.bookmarks.map(normalizeBookmark).filter(Boolean) : [],
     qcd: Array.from({ length: 10 }, (_, i) => normalizeSlot(Array.isArray(v.qcd) ? v.qcd[i] : null)),
-    jobs: Array.isArray(v.jobs) ? v.jobs.map(normalizeJob).filter(Boolean) : [...DEFAULT_JOBS],
-    myMenu: Array.isArray(v.myMenu) ? v.myMenu.map(normalizeMyMenu).filter(Boolean) : [...DEFAULT_MY_MENU],
+    ...(() => {
+      const baseJobs = Array.isArray(v.jobs) ? v.jobs.map(normalizeJob).filter(Boolean) : [...DEFAULT_JOBS];
+      // Migrate legacy myMenu entries into unified jobs without duplicating IDs
+      if (Array.isArray(v.myMenu) && Array.isArray(v.jobs)) {
+        const seen = new Set(baseJobs.map(j => j.id));
+        for (const [idx, legacy] of v.myMenu.entries()) {
+          const norm = normalizeJob(legacy, baseJobs.length + idx);
+          if (norm && !seen.has(norm.id)) {
+            seen.add(norm.id);
+            baseJobs.push(norm);
+          }
+        }
+      }
+      const jobFolders = normalizeJobFolders(Array.isArray(v.jobFolders) ? v.jobFolders : (Array.isArray(v.jobs) ? [] : DEFAULT_JOB_FOLDERS), baseJobs);
+      return { jobs: baseJobs, jobFolders };
+    })(),
     sftpProfiles: Array.isArray(v.sftpProfiles) ? v.sftpProfiles.map(normalizeSftpProfile).filter(Boolean) : [],
   };
 }

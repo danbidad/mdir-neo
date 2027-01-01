@@ -162,7 +162,8 @@ test('openLinkMenu offers context-sensitive actions and sequential hotkeys', () 
   ]) {
     const app = makeApp(directory, { platform: 'win32', entry });
     app.openLinkMenu();
-    assert.equal(app.modal.title, '링크 메뉴 (Any+L)');
+    assert.equal(app.modal.title, 'Link');
+    assert.equal(app.modal.titleHotkey, 'L');
     assert.equal(app.modal.cursor, 0);
     assert.deepEqual(app.modal.items.map(item => item.label), [...expected, ...common]);
     assert.deepEqual(app.modal.items.map(item => item.hotkey), app.modal.items.map((_, index) => String(index + 1)));
@@ -222,4 +223,44 @@ test('Any+L opens the menu and both hardlink creation flows run from its actions
   const externalLink = path.join(directory, 'external.txt');
   assert.equal(await fs.readFile(externalLink, 'utf8'), 'contents');
   assert.deepEqual(reload.mock.calls[1].arguments, [app.ws.location, { selectPath: externalLink }]);
+});
+
+test('openCurrentEntry navigates into directory symlinks and reports broken symlinks', async t => {
+  const directory = await temporaryDirectory(t);
+  const targetDir = path.join(directory, 'target-dir');
+  const linkPath = path.join(directory, 'dir-link');
+  await fs.mkdir(targetDir);
+
+  // 1. Directory symlink with linkTargetKind='directory' enters the directory
+  const app = makeApp(directory, {
+    entry: { kind: 'symlink', name: 'dir-link', path: linkPath, linkTarget: targetDir, linkTargetKind: 'directory' },
+  });
+  const load = t.mock.method(app, 'loadLocation', async () => {});
+  const view = t.mock.method(app, 'openBuiltInViewer', async () => {});
+  await app.openCurrentEntry();
+  assert.equal(load.mock.calls.length, 1);
+  assert.deepEqual(load.mock.calls[0].arguments, [{ ...app.ws.location, path: linkPath }, { recordHistory: true }]);
+  assert.equal(view.mock.calls.length, 0);
+
+  // 2. Directory symlink without pre-populated linkTargetKind still resolves via fs.stat and enters
+  const appFallback = makeApp(directory, {
+    entry: { kind: 'symlink', name: 'target-dir', path: targetDir, linkTarget: targetDir },
+  });
+  const loadFallback = t.mock.method(appFallback, 'loadLocation', async () => {});
+  const viewFallback = t.mock.method(appFallback, 'openBuiltInViewer', async () => {});
+  await appFallback.openCurrentEntry();
+  assert.equal(loadFallback.mock.calls.length, 1);
+  assert.deepEqual(loadFallback.mock.calls[0].arguments, [{ ...appFallback.ws.location, path: targetDir }, { recordHistory: true }]);
+  assert.equal(viewFallback.mock.calls.length, 0);
+
+  // 3. Broken symlink reports status message instead of opening viewer
+  const brokenApp = makeApp(directory, {
+    entry: { kind: 'symlink', name: 'dead-link', path: path.join(directory, 'dead-link'), linkTarget: 'missing', error: new Error('ENOENT') },
+  });
+  const brokenLoad = t.mock.method(brokenApp, 'loadLocation', async () => {});
+  const brokenView = t.mock.method(brokenApp, 'openBuiltInViewer', async () => {});
+  await brokenApp.openCurrentEntry();
+  assert.equal(brokenLoad.mock.calls.length, 0);
+  assert.equal(brokenView.mock.calls.length, 0);
+  assert.match(brokenApp.statusMessage, /링크 대상을 찾을 수 없습니다/);
 });

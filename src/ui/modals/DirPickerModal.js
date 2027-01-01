@@ -14,7 +14,8 @@ import { fitMiddle, fitText, layoutLineViewport } from '../layout.js';
 export class DirPickerController {
   constructor({
     mode = 'navigate',
-    title = '경로 선택',
+    title = 'Select Directory',
+    titleHotkey = '',
     initialPath = '',
     visitedHistory = [],
     operationHistory = [],
@@ -25,6 +26,7 @@ export class DirPickerController {
   } = {}) {
     this.purpose = mode;
     this.title = title;
+    this.titleHotkey = titleHotkey;
     this.inputMode = false; // false = Selection Hub, true = Input Mode
     this.focusZone = 'center'; // 'visited' | 'center' | 'operation'
     this.visitedIndex = 0; // 0 = newest (just above center)
@@ -278,10 +280,10 @@ export function renderDirPickerModal(buffer, picker, theme, { ascii = false, noC
   const boxW = Math.min(width - 2, Math.max(44, Math.floor(width * 0.86)));
   const boxX = Math.max(1, Math.floor((width - boxW) / 2));
 
-  const centerH = 5;
-  const maxHistRows = compact ? 2 : Math.max(3, Math.floor((height - centerH - 4) / 2));
-  const upperH = Math.min(maxHistRows + 2, Math.max(3, Math.floor((height - centerH) / 2)));
-  const lowerH = Math.min(maxHistRows + 2, Math.max(3, height - centerH - upperH));
+  const centerH = 6;
+  const maxHistRows = compact ? 2 : Math.max(3, Math.floor((height - centerH - 6) / 2));
+  const upperH = Math.min(maxHistRows + 3, Math.max(4, Math.floor((height - centerH) / 2)));
+  const lowerH = Math.min(maxHistRows + 3, Math.max(4, height - centerH - upperH));
   const totalH = upperH + centerH + lowerH;
   const startY = Math.max(0, Math.floor((height - totalH) / 2));
 
@@ -290,19 +292,19 @@ export function renderDirPickerModal(buffer, picker, theme, { ascii = false, noC
     : theme.modalTitleFg;
   const fillStyle = { fg: theme.modalFg, bg: theme.modalBg };
   const borderStyle = { fg: theme.modalBorder, bg: theme.modalBg };
-  const titleStyle = { fg: theme.modalTitleFg, bg: theme.modalTitleBg ?? theme.modalBg, bold: true };
+  const titleStyle = { fg: theme.modalTitleFg, bg: theme.modalTitleBg ?? theme.modalBg, bold: true, inverse: Boolean(noColor) };
   const selStyle = { fg: theme.modalSelectionFg, bg: theme.modalSelectionBg, bold: true, inverse: Boolean(noColor) };
 
   // 1. Upper Box: Visited History (newest at bottom of upper box, closest to center)
   buffer.drawBox({ x: boxX, y: startY, width: boxW, height: upperH }, {
-    fillStyle, borderStyle, title: '↑ 방문했던 모든 경로 (Del 삭제)', titleStyle, ascii, shadow: true,
+    fillStyle, borderStyle, title: 'Visited History (Del)', titleStyle, ascii, shadow: true,
   });
-  const upperVisible = upperH - 2;
+  const upperVisible = Math.max(1, upperH - 3);
   const vStart = Math.max(0, picker.visitedIndex - Math.floor(upperVisible / 2));
   for (let row = 0; row < upperVisible; row++) {
     // Bottom-most row inside upper box corresponds to index vStart (newest)
     const histIdx = vStart + (upperVisible - 1 - row);
-    const y = startY + 1 + row;
+    const y = startY + 2 + row;
     if (histIdx < 0 || histIdx >= picker.visitedHistory.length) continue;
     const isSel = picker.focusZone === 'visited' && histIdx === picker.visitedIndex;
     if (isSel) buffer.fillRect(boxX + 1, y, boxW - 2, 1, selStyle);
@@ -312,12 +314,12 @@ export function renderDirPickerModal(buffer, picker, theme, { ascii = false, noC
 
   // 2. Center Box: Active Path Input
   const centerY = startY + upperH;
-  const modeTag = picker.inputMode ? '[입력]' : '[허브]';
+  const modeTag = picker.inputMode ? '[Input]' : '[Hub]';
   buffer.drawBox({ x: boxX, y: centerY, width: boxW, height: centerH }, {
-    fillStyle, borderStyle, boxType: 'double', title: `${picker.title} ${modeTag}`, titleStyle, ascii, shadow: true,
+    fillStyle, borderStyle, boxType: 'single', title: `${picker.title} ${modeTag}`, titleStyle, titleHotkey: picker.titleHotkey, ascii, shadow: true,
   });
 
-  const inputY = centerY + 1;
+  const inputY = centerY + 2;
   const inputW = boxW - 4;
   const inputStyle = { fg: theme.modalInputFg, bg: theme.modalInputBg };
   buffer.fillRect(boxX + 2, inputY, inputW, 1, inputStyle);
@@ -326,7 +328,7 @@ export function renderDirPickerModal(buffer, picker, theme, { ascii = false, noC
   const vp = layoutLineViewport(pathText, inputW, { cursorCol });
   buffer.drawText(boxX + 2, inputY, vp.text, inputStyle, inputW);
 
-  const hintY = centerY + 3;
+  const hintY = centerY + 4;
   const hint = picker.inputMode
     ? 'Tab 자동완성  Ctrl+←→ 단어  Shift+←→ 선택  Esc 허브복귀  Enter 확정'
     : '↑↓ 히스토리  Del 삭제  Any+T/F10 MCD  Any+B/F11 북마크  e 직접입력';
@@ -335,13 +337,13 @@ export function renderDirPickerModal(buffer, picker, theme, { ascii = false, noC
   // 3. Lower Box: Operation History (newest at top of lower box, closest to center)
   const lowerY = centerY + centerH;
   buffer.drawBox({ x: boxX, y: lowerY, width: boxW, height: lowerH }, {
-    fillStyle, borderStyle, title: '↓ 작업에 사용했던 경로 (Del 삭제)', titleStyle, ascii, shadow: true,
+    fillStyle, borderStyle, title: 'Operation History (Del)', titleStyle, ascii, shadow: true,
   });
-  const lowerVisible = lowerH - 2;
+  const lowerVisible = Math.max(1, lowerH - 3);
   const oStart = Math.max(0, picker.operationIndex - Math.floor(lowerVisible / 2));
   for (let row = 0; row < lowerVisible; row++) {
     const histIdx = oStart + row;
-    const y = lowerY + 1 + row;
+    const y = lowerY + 2 + row;
     if (histIdx < 0 || histIdx >= picker.operationHistory.length) continue;
     const isSel = picker.focusZone === 'operation' && histIdx === picker.operationIndex;
     if (isSel) buffer.fillRect(boxX + 1, y, boxW - 2, 1, selStyle);

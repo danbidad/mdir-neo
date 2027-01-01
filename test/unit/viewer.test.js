@@ -110,6 +110,8 @@ test('CP949 and strict EUC-KR cross blocks and encoding switches preserve the by
 test('search reports raw offsets, overlapping matches and line-local highlight ranges', async t => {
   const {viewer} = await viewerFor(t, '가abcabca\n한글 한글', {chunkSize: 4});
   assert.deepEqual(await viewer.find({keyword: 'abca', from: 0}), {offset: 3, length: 4});
+  assert.deepEqual(await viewer.find({keyword: 'ABCA', from: 0}), {offset: 3, length: 4});
+  assert.equal(await viewer.find({keyword: 'ABCA', from: 0, caseSensitive: true}), null);
   assert.deepEqual(await viewer.find({keyword: 'abca', from: 4}), {offset: 6, length: 4});
   assert.deepEqual(await viewer.find({keyword: 'abca', from: 5, direction: 'backward'}), {offset: 3, length: 4});
   const page = await viewer.readPage({offset: 0, width: 4, wrap: true});

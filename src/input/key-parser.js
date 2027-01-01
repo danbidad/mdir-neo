@@ -76,7 +76,7 @@ function character(raw, code, modifiers = 0, enhanced = false, associatedText = 
     if (code >= 57344 && code <= 63743) return;
   }
   if (controlKeys[code]) {
-    const mods = (!enhanced && code === 8) ? (modifiers | 4) : modifiers;
+    const mods = (!enhanced && (code === 8 || code === 10)) ? (modifiers | 4) : modifiers;
     return event(raw, controlKeys[code], '', mods);
   }
   if (code < 32) {

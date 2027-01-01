@@ -39,30 +39,83 @@ async function protectFromSigint(run) {
   }
 }
 
-async function waitForKey(stdin) {
+const TERMINAL_NOISE_RE = /\x1b\[[IO]|\x1b\[\d+;\d+R|\x1b\[[?>=]?[\d;]*c|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[\d+;\d+;\d+;0;\d+;\d+_|\x1b\[\d+(?::\d+)*;\d+:3u|\x1b\[\?[\d;]*u|\x1b\[\?[\d;]*\$y|\x1b\[[\d;]*[nt]|\x00/g;
+const PARTIAL_ESCAPE_RE = /\x1b(?:\][^\x07\x1b]*|\[[?>=]?[\d;:]*)?$/;
+
+function stripTerminalNoise(text) {
+  return text.replace(TERMINAL_NOISE_RE, '');
+}
+
+async function waitForKey(stdin, { drainMs = (stdin === process.stdin && stdin.isTTY) ? 100 : 0 } = {}) {
   if (stdin.destroyed || stdin.readableEnded) return;
   const wasFlowing = stdin.readableFlowing;
-  const restoreRawMode = stdin.isTTY && !stdin.isRaw && typeof stdin.setRawMode === 'function';
+  const canSetRaw = stdin.isTTY && typeof stdin.setRawMode === 'function';
+  const restoreRawMode = canSetRaw && !stdin.isRaw;
 
-  if (restoreRawMode) stdin.setRawMode(true);
+  if (canSetRaw) {
+    stdin.setRawMode(true);
+  }
+  // Drain any stale JS-buffered bytes left in stdin before waiting for a fresh key.
+  if (!wasFlowing && typeof stdin.read === 'function') {
+    while (stdin.read() !== null) {}
+  }
   try {
     await new Promise((resolve, reject) => {
-      const finish = error => {
+      let pending = '';
+      let escTimer = null;
+      let drainTimer = null;
+      let armed = drainMs <= 0;
+
+      const finish = (reason, error) => {
+        clearTimeout(escTimer);
+        clearTimeout(drainTimer);
         stdin.removeListener('data', onData);
-        stdin.removeListener('end', finish);
-        stdin.removeListener('close', finish);
-        stdin.removeListener('error', finish);
+        stdin.removeListener('end', onEnd);
+        stdin.removeListener('close', onClose);
+        stdin.removeListener('error', onError);
         if (!wasFlowing) stdin.pause();
         if (error) reject(error);
         else resolve();
       };
-      const onData = () => finish();
 
-      stdin.once('data', onData);
-      stdin.once('end', finish);
-      stdin.once('close', finish);
-      stdin.once('error', finish);
+      const onEnd = () => finish('end');
+      const onClose = () => finish('close');
+      const onError = err => finish('error', err);
+
+      const onData = chunk => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk ?? ''), 'utf8');
+        const text = buf.toString('utf8');
+        if (!armed) return;
+        clearTimeout(escTimer);
+        if (!text) return;
+        const cleaned = stripTerminalNoise(pending + text);
+        pending = '';
+        if (!cleaned) return;
+        const partial = PARTIAL_ESCAPE_RE.exec(cleaned);
+        if (partial && partial.index === 0) {
+          pending = cleaned;
+          escTimer = setTimeout(() => {
+            if (pending) finish('esc-timeout');
+          }, 30);
+          return;
+        }
+        finish('key');
+      };
+
+      stdin.on('data', onData);
+      stdin.once('end', onEnd);
+      stdin.once('close', onClose);
+      stdin.once('error', onError);
       stdin.resume();
+
+      if (!armed) {
+        // On a real TTY (especially Windows ConPTY after a child shell exits),
+        // resume() flushes any stale OS console input buffer events asynchronously.
+        // Discard that initial burst before arming for a fresh keypress.
+        drainTimer = setTimeout(() => {
+          armed = true;
+        }, drainMs);
+      }
     });
   } finally {
     if (restoreRawMode) {
@@ -81,6 +134,7 @@ export async function runShellCommand({
   shell = detectShell({env}),
   capture = true,
   pauseAfter = false,
+  pauseDrainMs,
   stdout = process.stdout,
   stderr = process.stderr,
   stdin = process.stdin,
@@ -120,8 +174,9 @@ export async function runShellCommand({
   const finishedAt = Date.now();
 
   if (pauseAfter) {
-    stdout.write('계속하려면 아무 키나 누르세요...');
-    await waitForKey(stdin);
+    stdout.write('\n계속하려면 아무 키나 누르세요...');
+    await waitForKey(stdin, pauseDrainMs === undefined ? undefined : { drainMs: pauseDrainMs });
+    stdout.write('\n');
   }
 
   return {

@@ -107,7 +107,7 @@ export class SftpConnectController {
 export function renderSftpConnectModal(buffer, ctrl, theme, { ascii = false, noColor = false } = {}) {
   const { width, height } = buffer;
   const boxW = Math.min(width - 4, 68);
-  const boxH = Math.min(height - 2, Math.max(11, ctrl.items.length + 7));
+  const boxH = Math.min(height - 2, Math.max(12, ctrl.items.length + 8));
   const bx = Math.max(1, Math.floor((width - boxW) / 2));
   const by = Math.max(1, Math.floor((height - boxH) / 2));
 
@@ -116,45 +116,45 @@ export function renderSftpConnectModal(buffer, ctrl, theme, { ascii = false, noC
     : theme.modalTitleFg;
   const fillStyle = { fg: theme.modalFg, bg: theme.modalBg };
   const borderStyle = { fg: theme.sftpBorder, bg: theme.modalBg };
-  const titleStyle = { fg: theme.modalTitleFg, bg: theme.modalTitleBg ?? theme.modalBg, bold: true };
+  const titleStyle = { fg: theme.modalTitleFg, bg: theme.modalTitleBg ?? theme.modalBg, bold: true, inverse: Boolean(noColor) };
   const accentStyle = { fg: accentFg, bg: theme.modalBg, bold: true };
   const selStyle = { fg: theme.modalSelectionFg, bg: theme.modalSelectionBg, bold: true, inverse: Boolean(noColor) };
 
   buffer.drawBox({ x: bx, y: by, width: boxW, height: boxH }, {
-    fillStyle, borderStyle, boxType: 'double', title: 'SFTP 원격 연결 (Any+N)', titleStyle, ascii, shadow: true,
+    fillStyle, borderStyle, boxType: 'single', title: 'Network Connect', titleStyle, titleHotkey: 'N', ascii, shadow: true,
   });
 
   // Slot selector row
   const slotLabel = ctrl.targetSlot === '0'
     ? '[0:SFTP] (기본 SFTP 작업공간)'
     : `[${ctrl.targetSlot}:SFTP] (${ctrl.targetSlot}번 북마크 자동 등록)`;
-  buffer.drawText(bx + 2, by + 1, fitText(`할당 슬롯 (←→ / 0~7): ${slotLabel}`, boxW - 4).text, accentStyle, boxW - 4);
+  buffer.drawText(bx + 2, by + 2, fitText(`할당 슬롯 (←→ / 0~7): ${slotLabel}`, boxW - 4).text, accentStyle, boxW - 4);
 
   if (ctrl.passwordMode) {
-    buffer.drawText(bx + 2, by + 3, `비밀번호 입력 (${ctrl.pendingProfile?.host}):`, fillStyle, boxW - 4);
+    buffer.drawText(bx + 2, by + 4, `비밀번호 입력 (${ctrl.pendingProfile?.host}):`, fillStyle, boxW - 4);
     const mask = '*'.repeat(ctrl.passwordInput.length);
-    buffer.fillRect(bx + 2, by + 4, boxW - 4, 1, { fg: theme.modalInputFg, bg: theme.modalInputBg });
-    buffer.drawText(bx + 2, by + 4, mask, { fg: theme.modalInputFg, bg: theme.modalInputBg }, boxW - 4);
+    buffer.fillRect(bx + 2, by + 5, boxW - 4, 1, { fg: theme.modalInputFg, bg: theme.modalInputBg });
+    buffer.drawText(bx + 2, by + 5, mask, { fg: theme.modalInputFg, bg: theme.modalInputBg }, boxW - 4);
     buffer.drawText(bx + 2, by + boxH - 2, 'Enter 연결 · Esc 취소 (비밀번호는 디스크에 저장되지 않습니다)', accentStyle, boxW - 4);
-    return { visible: true, x: bx + 2 + Math.min(boxW - 5, mask.length), y: by + 4 };
+    return { visible: true, x: bx + 2 + Math.min(boxW - 5, mask.length), y: by + 5 };
   }
 
   if (ctrl.directMode) {
-    buffer.drawText(bx + 2, by + 3, '접속 주소 입력 (예: user@server.example.com:22/var/www):', fillStyle, boxW - 4);
+    buffer.drawText(bx + 2, by + 4, '접속 주소 입력 (예: user@server.example.com:22/var/www):', fillStyle, boxW - 4);
     const val = ctrl.directEditor.getText();
-    buffer.fillRect(bx + 2, by + 4, boxW - 4, 1, { fg: theme.modalInputFg, bg: theme.modalInputBg });
-    buffer.drawText(bx + 2, by + 4, fitText(val, boxW - 4).text, { fg: theme.modalInputFg, bg: theme.modalInputBg }, boxW - 4);
+    buffer.fillRect(bx + 2, by + 5, boxW - 4, 1, { fg: theme.modalInputFg, bg: theme.modalInputBg });
+    buffer.drawText(bx + 2, by + 5, fitText(val, boxW - 4).text, { fg: theme.modalInputFg, bg: theme.modalInputBg }, boxW - 4);
     buffer.drawText(bx + 2, by + boxH - 2, 'Enter 연결 · Esc 목록 복귀', accentStyle, boxW - 4);
-    return { visible: true, x: bx + 2 + Math.min(boxW - 5, ctrl.directEditor.cursor.col), y: by + 4 };
+    return { visible: true, x: bx + 2 + Math.min(boxW - 5, ctrl.directEditor.cursor.col), y: by + 5 };
   }
 
-  const listH = Math.max(1, boxH - 5);
+  const listH = Math.max(1, boxH - 6);
   const scroll = Math.max(0, ctrl.cursor - Math.floor(listH / 2));
   for (let i = 0; i < listH; i++) {
     const idx = scroll + i;
     if (idx >= ctrl.items.length) break;
     const item = ctrl.items[idx];
-    const y = by + 3 + i;
+    const y = by + 4 + i;
     const isSel = idx === ctrl.cursor;
     const tag = item.source === 'ssh_config' ? '[SSH] ' : item.source === 'profile' ? '[저장] ' : '';
     const detail = item.host ? `${item.name} (${item.username ? item.username + '@' : ''}${item.host}:${item.port})` : item.name;

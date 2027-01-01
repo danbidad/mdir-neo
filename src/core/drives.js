@@ -15,11 +15,28 @@ const CSC_COMPILERS = [
 
 const DRIVE_HELPER_SOURCE = String.raw`
 using System;
+using System.Collections.Generic;
+using System.Management;
 using System.Runtime.InteropServices;
 using System.Text;
 
 internal static class DriveScanner
 {
+    private const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400u;
+    private const uint IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS = 0x00560000u;
+    private const uint FILE_SHARE_READ_WRITE = 0x00000003u;
+    private const uint OPEN_EXISTING = 3u;
+    private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+    private static Dictionary<int, string> _physicalDiskTypes;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct STORAGE_PROPERTY_QUERY
+    {
+        public uint PropertyId;
+        public uint QueryType;
+        public byte AdditionalParameters;
+    }
+
     [DllImport("kernel32.dll")]
     private static extern uint SetErrorMode(uint mode);
 
@@ -38,6 +55,128 @@ internal static class DriveScanner
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern bool GetDiskFreeSpaceExW(
         string root, out ulong freeBytesAvailable, out ulong totalBytes, out ulong totalFreeBytes);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(
+        string fileName, uint desiredAccess, uint shareMode,
+        IntPtr securityAttributes, uint creationDisposition,
+        uint flagsAndAttributes, IntPtr templateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(
+        IntPtr device, uint ioControlCode,
+        ref STORAGE_PROPERTY_QUERY inBuffer, int inBufferSize,
+        byte[] outBuffer, int outBufferSize,
+        out uint bytesReturned, IntPtr overlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(
+        IntPtr device, uint ioControlCode,
+        IntPtr inBuffer, int inBufferSize,
+        byte[] outBuffer, int outBufferSize,
+        out uint bytesReturned, IntPtr overlapped);
+
+    private static Dictionary<int, string> LoadPhysicalDiskTypes()
+    {
+        if (_physicalDiskTypes != null) return _physicalDiskTypes;
+        _physicalDiskTypes = new Dictionary<int, string>();
+        try
+        {
+            ManagementScope scope = new ManagementScope(@"\\.\root\Microsoft\Windows\Storage");
+            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT DeviceId, MediaType, BusType FROM MSFT_PhysicalDisk")))
+            {
+                foreach (ManagementObject obj in searcher.Get())
+                {
+                    int id;
+                    if (!int.TryParse(Convert.ToString(obj["DeviceId"]), out id)) continue;
+                    int bus = obj["BusType"] != null ? Convert.ToInt32(obj["BusType"]) : -1;
+                    int media = obj["MediaType"] != null ? Convert.ToInt32(obj["MediaType"]) : 0;
+                    if (bus == 7 || bus == 4) _physicalDiskTypes[id] = "EXT";
+                    else if (bus == 12 || bus == 13) _physicalDiskTypes[id] = "SD";
+                    else if (bus == 14 || bus == 15) _physicalDiskTypes[id] = "VHD";
+                    else if (bus == 17 || media == 4 || media == 5) _physicalDiskTypes[id] = "SSD";
+                    else if (media == 3) _physicalDiskTypes[id] = "HDD";
+                }
+            }
+        }
+        catch
+        {
+            // Ignore WMI permission or availability failures.
+        }
+        return _physicalDiskTypes;
+    }
+
+    private static string DetectMediaType(char letter, uint driveType)
+    {
+        if (driveType == 4) return "NET";
+        if (driveType == 5) return "ODD";
+        if (driveType == 6) return "RAM";
+        if (driveType != 2 && driveType != 3) return "";
+
+        int busType = -1;
+        int seekPenalty = -1; // 0 = SSD, 1 = HDD
+        int firstDiskNumber = -1;
+        IntPtr h = CreateFileW("\\\\.\\" + letter + ":", 0u, FILE_SHARE_READ_WRITE, IntPtr.Zero, OPEN_EXISTING, 0u, IntPtr.Zero);
+        if (h != IntPtr.Zero && h != INVALID_HANDLE_VALUE)
+        {
+            try
+            {
+                int qSize = Marshal.SizeOf(typeof(STORAGE_PROPERTY_QUERY));
+                byte[] outBuf = new byte[512];
+                uint returned;
+
+                STORAGE_PROPERTY_QUERY devQuery = new STORAGE_PROPERTY_QUERY { PropertyId = 0u, QueryType = 0u };
+                if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, ref devQuery, qSize, outBuf, outBuf.Length, out returned, IntPtr.Zero) && returned >= 32)
+                {
+                    busType = BitConverter.ToInt32(outBuf, 28);
+                }
+
+                STORAGE_PROPERTY_QUERY seekQuery = new STORAGE_PROPERTY_QUERY { PropertyId = 7u, QueryType = 0u };
+                if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, ref seekQuery, qSize, outBuf, outBuf.Length, out returned, IntPtr.Zero) && returned >= 9)
+                {
+                    seekPenalty = outBuf[8] != 0 ? 1 : 0;
+                }
+
+                if (busType < 0 && seekPenalty < 0)
+                {
+                    if (DeviceIoControl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, IntPtr.Zero, 0, outBuf, outBuf.Length, out returned, IntPtr.Zero) && returned >= 16)
+                    {
+                        int count = BitConverter.ToInt32(outBuf, 0);
+                        if (count > 0) firstDiskNumber = BitConverter.ToInt32(outBuf, 8);
+                    }
+                }
+            }
+            finally
+            {
+                CloseHandle(h);
+            }
+        }
+
+        if (driveType == 2) // DRIVE_REMOVABLE
+        {
+            if (busType == 12 || busType == 13) return "SD";
+            if (busType == 7) return "USB";
+            if (letter == 'A' || letter == 'B') return "REM";
+            return "USB";
+        }
+
+        // DRIVE_FIXED
+        if (busType == 7 || busType == 4) return "EXT"; // External USB / FireWire fixed disk
+        if (busType == 12 || busType == 13) return "SD";
+        if (busType == 14 || busType == 15) return "VHD";
+        if (busType == 17 || busType == 18 || busType == 19) return "SSD"; // NVMe / SCM / UFS
+        if (seekPenalty == 0) return "SSD";
+        if (seekPenalty == 1) return "HDD";
+        if (firstDiskNumber >= 0)
+        {
+            string wmiType;
+            if (LoadPhysicalDiskTypes().TryGetValue(firstDiskNumber, out wmiType)) return wmiType;
+        }
+        return "DSK";
+    }
 
     private static void AppendJsonString(StringBuilder sb, string value)
     {
@@ -76,10 +215,14 @@ internal static class DriveScanner
             bool spaceOk = GetDiskFreeSpaceExW(root, out freeAvail, out total, out totalFree);
             if (!volOk && !spaceOk && driveType != 2 && driveType != 5) continue;
 
+            string mediaType = DetectMediaType(letter, driveType);
+
             if (!first) sb.Append(',');
             first = false;
             sb.Append("{\"letter\":\"").Append(letter).Append("\",\"label\":");
             AppendJsonString(sb, volOk ? volName.ToString() : "");
+            sb.Append(",\"mediaType\":");
+            AppendJsonString(sb, mediaType);
             sb.Append(",\"ready\":").Append(spaceOk ? "true" : "false");
             sb.Append(",\"totalBytes\":").Append(spaceOk ? total.ToString() : "-1");
             sb.Append(",\"freeBytes\":").Append(spaceOk ? freeAvail.ToString() : "-1");
@@ -129,7 +272,7 @@ export async function ensureDriveHelper({
     const executable = path.join(tempDir, 'DriveScanner.exe');
     await fs.writeFile(source, DRIVE_HELPER_SOURCE, 'utf8');
     await execFileAsync(compilerPath, [
-      '/nologo', '/target:exe', '/optimize+', '/platform:anycpu', `/out:${executable}`, source,
+      '/nologo', '/target:exe', '/optimize+', '/platform:anycpu', '/r:System.Management.dll', `/out:${executable}`, source,
     ], { timeout: timeoutMs, windowsHide: true });
     try {
       await fs.rename(executable, outPath);
@@ -150,12 +293,14 @@ function normalizeDriveEntry(raw) {
   const totalBytes = Number.isFinite(raw?.totalBytes) ? raw.totalBytes : -1;
   const freeBytes = Number.isFinite(raw?.freeBytes) ? raw.freeBytes : -1;
   const ready = Boolean(raw?.ready) && totalBytes >= 0;
+  const mediaType = typeof raw?.mediaType === 'string' ? raw.mediaType.trim().toUpperCase() : '';
   return {
     kind: 'drive',
     letter,
     name: `${letter}:`,
     path: `${letter}:\\`,
     label: typeof raw?.label === 'string' ? raw.label : '',
+    mediaType,
     totalBytes: ready ? totalBytes : -1,
     freeBytes: ready ? freeBytes : -1,
     ready,
@@ -221,20 +366,31 @@ export function formatCompactDriveSize(bytes) {
   return `${rounded}${units[u]}`;
 }
 
+export function formatDriveBase(drive) {
+  const letterTag = `[-${drive.letter}-]`;
+  const media = typeof drive?.mediaType === 'string' ? drive.mediaType.trim().toUpperCase() : '';
+  return media ? `${letterTag} ${media.padEnd(3)}` : letterTag;
+}
+
 export function formatDriveCellLabel(drive) {
-  if (!drive.ready) return `[-${drive.letter}-] —`;
-  return `[-${drive.letter}-] ${formatShortCapacity(drive.totalBytes)}`;
+  const base = formatDriveBase(drive);
+  if (!drive.ready) return `${base} —`;
+  return `${base} ${formatShortCapacity(drive.totalBytes)}`;
 }
 
 function formatDriveLeft(drive, budget) {
-  const base = `[-${drive.letter}-]`;
-  if (!drive.label) return displayWidth(base) <= budget ? base : fitText(base, budget).text;
+  const base = formatDriveBase(drive);
+  const letterTag = `[-${drive.letter}-]`;
+  if (Number.isFinite(budget) && displayWidth(base) > budget) {
+    return displayWidth(letterTag) <= budget ? letterTag : fitText(letterTag, budget).text;
+  }
+  if (!drive.label) return base;
 
   const full = `${base} ${drive.label}`;
   if (!Number.isFinite(budget) || displayWidth(full) <= budget) return full;
 
   const labelBudget = budget - displayWidth(base) - 1;
-  if (labelBudget <= 0) return fitText(base, budget).text;
+  if (labelBudget <= 0) return base;
 
   const truncated = fitText(drive.label, labelBudget).text;
   if (truncated && truncated !== '…') {
@@ -244,11 +400,11 @@ function formatDriveLeft(drive, budget) {
   if (firstChar && displayWidth(firstChar) <= labelBudget) {
     return `${base} ${firstChar}`;
   }
-  return fitText(base, budget).text;
+  return base;
 }
 
 function drivePartsForTier(drive, tier) {
-  const base = `[-${drive.letter}-]`;
+  const base = formatDriveBase(drive);
   const leftWithLabel = drive.label ? `${base} ${drive.label}` : base;
   if (tier >= 3) return { left: leftWithLabel, right: '' };
 
@@ -311,18 +467,29 @@ export function formatDriveFooterDetail(drive, maxWidth = Infinity) {
   return formatDriveListLabel(drive, maxWidth, { alignRight: false });
 }
 
-async function fetchWindowsVolumeLabels() {
+const FALLBACK_DRIVE_TYPE_MAP = Object.freeze({
+  Fixed: 'DSK',
+  Removable: 'USB',
+  Network: 'NET',
+  CDRom: 'ODD',
+  Ram: 'RAM',
+});
+
+async function fetchWindowsVolumeMetadata() {
   try {
     // Force UTF-8 output so Korean/Unicode volume labels are not mojibaked under CP949 PowerShell 5.1.
     const { stdout } = await execFileAsync('powershell.exe', [
       '-NoProfile', '-NonInteractive', '-Command',
-      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [System.IO.DriveInfo]::GetDrives() | ForEach-Object { if ($_.IsReady) { "$($_.Name[0])|$($_.VolumeLabel)" } }',
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [System.IO.DriveInfo]::GetDrives() | ForEach-Object { $lbl = if ($_.IsReady) { $_.VolumeLabel } else { "" }; "$($_.Name[0])|$($_.DriveType)|$lbl" }',
     ], { windowsHide: true, timeout: 1500, encoding: 'utf8' });
     const map = new Map();
     for (const line of stdout.split(/\r?\n/)) {
-      const [letter, ...rest] = line.split('|');
+      const [letter, driveType, ...rest] = line.split('|');
       if (letter && letter.trim()) {
-        map.set(letter.trim().toUpperCase(), rest.join('|').trim());
+        map.set(letter.trim().toUpperCase(), {
+          mediaType: FALLBACK_DRIVE_TYPE_MAP[driveType?.trim()] || '',
+          label: rest.join('|').trim(),
+        });
       }
     }
     return map;
@@ -381,7 +548,7 @@ export class DriveCache {
         return nativeDrives;
       }
 
-      const labelsPromise = fetchWindowsVolumeLabels();
+      const metaPromise = fetchWindowsVolumeMetadata();
       const letters = Array.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ');
       const results = await Promise.all(letters.map(async letter => {
         const root = `${letter}:\\`;
@@ -403,6 +570,7 @@ export class DriveCache {
             name: `${letter}:`,
             path: root,
             label: '',
+            mediaType: '',
             totalBytes,
             freeBytes,
             ready: totalBytes >= 0,
@@ -415,14 +583,19 @@ export class DriveCache {
       }));
       // Publish drive entries immediately once stat/statfs finish so layout/column counts stay stable.
       const baseDrives = results.filter(Boolean);
-      const prevLabels = new Map(this.#drives.map(d => [d.letter, d.label]));
-      this.#drives = baseDrives.map(d => ({ ...d, label: prevLabels.get(d.letter) || '' }));
+      const prevByLetter = new Map(this.#drives.map(d => [d.letter, d]));
+      this.#drives = baseDrives.map(d => ({
+        ...d,
+        label: prevByLetter.get(d.letter)?.label || '',
+        mediaType: prevByLetter.get(d.letter)?.mediaType || '',
+      }));
       resolveFast(this.#drives);
 
-      const labels = await labelsPromise;
+      const meta = await metaPromise;
       const drives = baseDrives.map(d => ({
         ...d,
-        label: labels.get(d.letter) || '',
+        label: meta.get(d.letter)?.label || '',
+        mediaType: meta.get(d.letter)?.mediaType || '',
       }));
       this.#drives = drives;
       this.#lastRefresh = Date.now();

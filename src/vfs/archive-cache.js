@@ -1,6 +1,6 @@
 import {addAbortListener} from 'node:events';
 import {createReadStream, createWriteStream} from 'node:fs';
-import {chmod, mkdtemp, rm, rmdir} from 'node:fs/promises';
+import {chmod, mkdir, mkdtemp, rm, rmdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {resolve, join} from 'node:path';
 import {Readable, Transform} from 'node:stream';
@@ -36,6 +36,7 @@ export async function createArchiveCache({
 } = {}) {
   if (!validOffset(maxCacheBytes)) throw new VfsError('EINVAL', 'Invalid archive cache limit');
 
+  await mkdir(tempRoot, {recursive: true});
   const directory = await mkdtemp(resolve(tempRoot, 'mdir-archive-'));
   const posix = process.platform !== 'win32';
   if (posix) {
